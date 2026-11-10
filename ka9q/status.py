@@ -220,6 +220,24 @@ class ChannelStatus:
     sweep_epoch_sample: Optional[int] = None   # SWEEP_EPOCH_SAMPLE (signed int64)
     sweep_epoch_frac: Optional[float] = None   # SWEEP_EPOCH_FRAC (fraction of a sample)
 
+    # Input anchor (every linear channel) and TS-1 pilot report (pilot on)
+    input_epoch: Optional[int] = None          # INPUT_EPOCH: the epoch the anchor belongs to
+    anchor_rtp: Optional[int] = None           # ANCHOR_RTP: RTP timestamp of the anchor sample
+    anchor_input_sample: Optional[int] = None  # ANCHOR_INPUT_SAMPLE: its input-counter index (signed)
+    pilot_enable: Optional[bool] = None        # PILOT_ENABLE
+    pilot_edge_sample: Optional[int] = None    # PILOT_EDGE_SAMPLE: the edge on the input counter (signed)
+    pilot_edge_frac: Optional[float] = None    # PILOT_EDGE_FRAC: fraction of an input sample after it
+    pilot_edge_utc_ns: Optional[int] = None    # PILOT_EDGE_UTC: the named second, ns
+    pilot_host_time_ns: Optional[int] = None   # PILOT_HOST_TIME: host clock carried back to the edge, ns
+    pilot_edge_sigma: Optional[float] = None   # PILOT_EDGE_SIGMA, s
+    pilot_snr: Optional[float] = None          # PILOT_SNR, dB
+    pilot_lock: Optional[bool] = None          # PILOT_LOCK
+    pilot_fold_count: Optional[int] = None     # PILOT_FOLD_COUNT, s
+    pilot_filter_delay: Optional[float] = None # PILOT_FILTER_DELAY, s
+    pilot_battery: Optional[List[float]] = None  # PILOT_BATTERY: plateau amp, fit rms, fold retention,
+                                                 # split-half delta, prominence, transition width,
+                                                 # apex distance, edge offset
+
     # Filter (primary)
     low_edge: Optional[float] = None           # LOW_EDGE (Hz)
     high_edge: Optional[float] = None          # HIGH_EDGE (Hz)
@@ -390,7 +408,7 @@ def decode_status_packet(buffer: bytes) -> Optional[ChannelStatus]:
     """
     # Imported here to avoid circular import at module load time.
     from .control import (
-        decode_bool, decode_double, decode_float, decode_int,
+        decode_bool, decode_double, decode_float, decode_int, decode_int64,
         decode_int32, decode_int64, decode_socket, decode_string,
     )
 
@@ -522,6 +540,39 @@ def decode_status_packet(buffer: bytes) -> Optional[ChannelStatus]:
             st.sweep_epoch_sample = v - (1 << 64) if v >= (1 << 63) else v
         elif t == StatusType.SWEEP_EPOCH_FRAC:
             st.sweep_epoch_frac = decode_double(data, optlen)
+
+        # ---- Input anchor and TS-1 pilot ----
+        elif t == StatusType.INPUT_EPOCH:
+            st.input_epoch = decode_int64(data, optlen)
+        elif t == StatusType.ANCHOR_RTP:
+            st.anchor_rtp = decode_int(data, optlen) & 0xFFFFFFFF
+        elif t == StatusType.ANCHOR_INPUT_SAMPLE:
+            v = decode_int64(data, optlen)
+            st.anchor_input_sample = v - (1 << 64) if v >= (1 << 63) else v
+        elif t == StatusType.PILOT_ENABLE:
+            st.pilot_enable = decode_bool(data, optlen)
+        elif t == StatusType.PILOT_EDGE_SAMPLE:
+            v = decode_int64(data, optlen)
+            st.pilot_edge_sample = v - (1 << 64) if v >= (1 << 63) else v
+        elif t == StatusType.PILOT_EDGE_FRAC:
+            st.pilot_edge_frac = decode_double(data, optlen)
+        elif t == StatusType.PILOT_EDGE_UTC:
+            st.pilot_edge_utc_ns = decode_int64(data, optlen)
+        elif t == StatusType.PILOT_HOST_TIME:
+            st.pilot_host_time_ns = decode_int64(data, optlen)
+        elif t == StatusType.PILOT_EDGE_SIGMA:
+            st.pilot_edge_sigma = decode_double(data, optlen)
+        elif t == StatusType.PILOT_SNR:
+            st.pilot_snr = decode_double(data, optlen)
+        elif t == StatusType.PILOT_LOCK:
+            st.pilot_lock = decode_bool(data, optlen)
+        elif t == StatusType.PILOT_FOLD_COUNT:
+            st.pilot_fold_count = decode_int(data, optlen)
+        elif t == StatusType.PILOT_FILTER_DELAY:
+            st.pilot_filter_delay = decode_double(data, optlen)
+        elif t == StatusType.PILOT_BATTERY:
+            n = optlen // 4
+            st.pilot_battery = list(struct.unpack_from(">" + "f" * n, data)) if n else []
 
         # ---- Demod class / preset ----
         elif t == StatusType.DEMOD_TYPE:

@@ -137,6 +137,20 @@ class StatusType:
     SWEEP_START = 121
     SWEEP_EPOCH_FRAC = 216  # fraction of an input sample after SWEEP_EPOCH_SAMPLE (double); pending upstream; Phil assigns final numbers
     SWEEP_EPOCH_SAMPLE = 217  # input-counter index of a recent sweep start (SIGNED int64); pending upstream; Phil assigns final numbers
+    PILOT_ENABLE = 218  # bool, command and status: the pilot detector on for this channel; pending upstream; Phil assigns final numbers
+    PILOT_BATTERY = 228  # vector of 8 floats: the fold's quality numbers; pending upstream; Phil assigns final numbers
+    PILOT_FILTER_DELAY = 229  # double, the channel filter's group delay, s; pending upstream; Phil assigns final numbers
+    PILOT_FOLD_COUNT = 230  # int, seconds folded; pending upstream; Phil assigns final numbers
+    PILOT_LOCK = 231  # bool, Costas quiet gate and SNR floor; pending upstream; Phil assigns final numbers
+    PILOT_SNR = 232  # double, dB; pending upstream; Phil assigns final numbers
+    PILOT_EDGE_SIGMA = 233  # double, s; pending upstream; Phil assigns final numbers
+    PILOT_HOST_TIME = 234  # int64, the host clock carried back to the edge, ns; pending upstream; Phil assigns final numbers
+    PILOT_EDGE_UTC = 235  # int64, the named second, ns on GPS_TIME's scale; pending upstream; Phil assigns final numbers
+    PILOT_EDGE_FRAC = 236  # double, fraction of an input sample after PILOT_EDGE_SAMPLE; pending upstream; Phil assigns final numbers
+    PILOT_EDGE_SAMPLE = 237  # int64, the edge on the input sample counter (SIGNED); pending upstream; Phil assigns final numbers
+    ANCHOR_INPUT_SAMPLE = 238  # int64, input-counter index of the anchor sample (SIGNED); pending upstream; Phil assigns final numbers
+    ANCHOR_RTP = 239  # int32, RTP timestamp of the anchor sample; pending upstream; Phil assigns final numbers
+    INPUT_EPOCH = 240  # int64, the front-end epoch the anchor belongs to; pending upstream; Phil assigns final numbers
 
 
 # Command packet type

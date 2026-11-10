@@ -2689,6 +2689,29 @@ class RadiodControl:
                     f"period={period_s} s, duration={duration_s} s, start={start_s} s")
         self.send_command(cmdbuffer)
 
+    def set_pilot(self, ssrc: int, enable: bool) -> None:
+        """
+        Turn radiod's TS-1 pilot detector on or off for this channel.
+
+        radiod starts the detector on the channel's next block, or stops it
+        and drops its last report.  It refuses a channel whose input/output
+        rate ratio is not an integer, or with filter2 on; PILOT_ENABLE in the
+        channel's status then reads False.  The edge reports (PILOT_*) follow
+        about one fold later.  Fold length and SNR floor come from the preset.
+
+        Note: PILOT_ENABLE (218) and the pilot status types (228-240) are
+        provisional until Phil assigns final numbers.
+        """
+        _validate_ssrc(ssrc)
+        cmdbuffer = bytearray()
+        cmdbuffer.append(CMD)
+        encode_int(cmdbuffer, StatusType.PILOT_ENABLE, 1 if enable else 0)
+        encode_int(cmdbuffer, StatusType.OUTPUT_SSRC, ssrc)
+        encode_int(cmdbuffer, StatusType.COMMAND_TAG, secrets.randbits(31))
+        encode_eol(cmdbuffer)
+        logger.info(f"Setting pilot for SSRC {ssrc}: {'on' if enable else 'off'}")
+        self.send_command(cmdbuffer)
+
     def set_pll(self, ssrc: int, enable: bool, bandwidth_hz: Optional[float] = None, square: bool = False):
         """
         Configure PLL (Phase-Locked Loop) for carrier tracking in linear modes

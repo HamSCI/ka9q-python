@@ -330,13 +330,28 @@ def generate_types_py(
 # Diff / check / apply
 # ---------------------------------------------------------------------------
 # StatusType tags HamSCI defines ahead of upstream ka9q-radio (the dechirp
-# branch).  generate_types_py() emits them into types.py so --apply is
+# and pilot branches).  generate_types_py() emits them into types.py so --apply is
 # idempotent; _check_enum() tolerates them as EXTRA, fails if upstream reuses
 # one of the numbers under another name, and warns once upstream has the name
 # (then delete the entry here).
 PENDING_UPSTREAM_STATUS_TABLE = [
     ("SWEEP_EPOCH_FRAC", 216, "fraction of an input sample after SWEEP_EPOCH_SAMPLE (double)"),
     ("SWEEP_EPOCH_SAMPLE", 217, "input-counter index of a recent sweep start (SIGNED int64)"),
+    # TS-1 pilot detector and input anchor (the pilot branch)
+    ("PILOT_ENABLE", 218, "bool, command and status: the pilot detector on for this channel"),
+    ("PILOT_BATTERY", 228, "vector of 8 floats: the fold's quality numbers"),
+    ("PILOT_FILTER_DELAY", 229, "double, the channel filter's group delay, s"),
+    ("PILOT_FOLD_COUNT", 230, "int, seconds folded"),
+    ("PILOT_LOCK", 231, "bool, Costas quiet gate and SNR floor"),
+    ("PILOT_SNR", 232, "double, dB"),
+    ("PILOT_EDGE_SIGMA", 233, "double, s"),
+    ("PILOT_HOST_TIME", 234, "int64, the host clock carried back to the edge, ns"),
+    ("PILOT_EDGE_UTC", 235, "int64, the named second, ns on GPS_TIME's scale"),
+    ("PILOT_EDGE_FRAC", 236, "double, fraction of an input sample after PILOT_EDGE_SAMPLE"),
+    ("PILOT_EDGE_SAMPLE", 237, "int64, the edge on the input sample counter (SIGNED)"),
+    ("ANCHOR_INPUT_SAMPLE", 238, "int64, input-counter index of the anchor sample (SIGNED)"),
+    ("ANCHOR_RTP", 239, "int32, RTP timestamp of the anchor sample"),
+    ("INPUT_EPOCH", 240, "int64, the front-end epoch the anchor belongs to"),
 ]
 PENDING_COMMENT = "pending upstream; Phil assigns final numbers"
 PENDING_UPSTREAM_STATUS = {n for n, _, _ in PENDING_UPSTREAM_STATUS_TABLE}
