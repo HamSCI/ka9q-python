@@ -65,6 +65,15 @@ logger = logging.getLogger(__name__)
 from ._multicast import join_multicast_all_interfaces
 
 
+@dataclass(frozen=True)
+class _PendingRestore:
+    """What the receive thread needs to apply a restore."""
+
+    old_ssrc: int
+    channel_info: ChannelInfo
+    granted_encoding: int
+
+
 @dataclass
 class _ChannelSlot:
     """Per-SSRC state within a MultiStream."""
@@ -120,12 +129,15 @@ class _ChannelSlot:
     # Host time from which the monitor waits for the first packet: set by
     # start(), or by add_channel() after start.  0 = not watched yet.
     watch_since: float = 0.0
-    # Held by the receive path for each packet's whole handling (resequencer
-    # through assembler) and by _attempt_restore for its flush and swap, so
-    # a restore never lands between a packet's resequencing and its
-    # delivery.  Re-entrant: an on_samples callback runs under it.
+    # Held for each packet's whole handling (resequencer through
+    # assembler) and while a posted restore is applied, so a restore never
+    # lands between a packet's resequencing and its delivery.  Both run on
+    # the receive thread; re-entrant, since on_samples runs under it.
     lock: threading.RLock = field(default_factory=threading.RLock,
                                   repr=False, compare=False)
+    # A restore the monitor posted (ensure_channel succeeded) for the
+    # receive thread to apply; see MultiStream._apply_pending_restores.
+    pending_restore: Optional["_PendingRestore"] = None
 
     def delivery(self) -> DeliveryAssembler:
         """The slot's DeliveryAssembler, built on first use."""
@@ -189,6 +201,9 @@ class MultiStream:
         self._receive_thread: Optional[threading.Thread] = None
         self._monitor_thread: Optional[threading.Thread] = None
         self._unknown_ssrcs: Set[int] = set()
+        # Set by the monitor after it posts a restore to a slot; the
+        # receive thread applies every posted restore when it sees it.
+        self._restore_posted = False
 
     def add_channel(
         self,
@@ -427,6 +442,9 @@ class MultiStream:
             self._monitor_thread.join(timeout=5.0)
             self._monitor_thread = None
 
+        # A restore posted but never applied (receive thread gone).
+        self._apply_pending_restores()
+
         # Flush all resequencers
         for ssrc, slot in self._slots.items():
             try:
@@ -531,6 +549,7 @@ class MultiStream:
                 data, arrival = recv_stamped(self._socket, 8192,
                                              self._rx_stamped)
             except socket.timeout:
+                self._apply_pending_restores()
                 continue
             except OSError:
                 if self._running:
@@ -549,6 +568,10 @@ class MultiStream:
         """
         if len(data) < 12:
             return
+        # Before the SSRC lookup, so a packet on a restored channel's new
+        # SSRC finds its re-keyed slot.
+        if self._restore_posted:
+            self._apply_pending_restores()
 
         # Fast SSRC peek before full header parse
         ssrc = struct.unpack_from("!I", data, 8)[0]
@@ -815,20 +838,13 @@ class MultiStream:
 
     def _attempt_restore(self, ssrc: int, slot: _ChannelSlot,
                          now: Optional[float] = None) -> None:
-        """Re-provision a dropped slot's channel.
+        """Re-provision a dropped slot's channel (monitor thread).
 
-        ensure_channel runs outside slot.lock (it waits on radiod).  Then,
-        under the lock, the slot's pending deliveries go out (the
-        resequencer keeps its buffered packets, ruling R2) and the slot
-        picks its line:
-        - same SSRC and same granted encoding: radiod's channel, and its
-          RTP clock, survived; the resequencer, quality and assembler stay,
-          so returning packets fill or interrupt by the resequencer's rules
-          and an outage stays one epoch;
-        - otherwise a fresh resequencer, and the next delivery opens epoch
-          `channel_recreated`; quality and assembler stay, so epoch
-          numbers and totals continue.
-        on_stream_restored fires after the lock is released.
+        ensure_channel runs here, outside any lock (it waits on radiod).
+        On success the monitor posts the restore to the slot, restarts its
+        silence clock and fires on_stream_restored; the receive thread
+        applies the posted restore (_apply_pending_restores), so on_samples
+        only ever runs on the receive thread.
         """
         if now is None:
             now = time.time()
@@ -852,13 +868,63 @@ class MultiStream:
             )
             return
 
-        new_ssrc = channel_info.ssrc
         # The granted wire encoding is the authority for parsing (same rule
         # as add_channel(); parsing with a stale dtype NaN-poisons samples).
         granted = (getattr(channel_info, 'encoding', 0)
                    or slot.requested_encoding)
+        # Restart the silence clock: left at the last packet before the
+        # outage, it made the next health check drop the channel again,
+        # once a second until packets returned.  The restored channel gets
+        # a full drop_timeout_sec to deliver.
+        slot.last_packet_time = now
+        slot.last_output_time = 0.0
+        slot.gap_storm_secs = 0.0
+        slot.dropped = False
+        # One assignment publishes the restore; then raise the flag.
+        slot.pending_restore = _PendingRestore(ssrc, channel_info, granted)
+        self._restore_posted = True
+
+        logger.info(
+            f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz restored "
+            f"(SSRC={channel_info.ssrc})"
+        )
+        callback = slot.on_stream_restored
+        if callback:
+            try:
+                callback(channel_info)
+            except Exception:
+                logger.exception("Error in on_stream_restored callback")
+
+    def _apply_pending_restores(self) -> None:
+        """Apply every restore the monitor posted (receive thread; also
+        stop(), and a harness that drives MultiStream without threads).
+
+        Under the slot's lock: deliver the pending batch (the assembler
+        only; the resequencer keeps its buffered packets, ruling R2), then
+        pick the line:
+        - same SSRC and same granted encoding: radiod's channel, and its
+          RTP clock, survived; resequencer, quality and assembler stay, so
+          returning packets fill or interrupt by the resequencer's rules
+          and an outage stays one epoch;
+        - otherwise a fresh resequencer, and the next delivery opens epoch
+          `channel_recreated`; quality and assembler stay, so epoch
+          numbers and totals continue.
+        """
+        # Clear first: a restore posted during the scan raises it again.
+        self._restore_posted = False
+        for slot in list(self._slots.values()):
+            if slot.pending_restore is not None:
+                self._apply_restore(slot)
+
+    def _apply_restore(self, slot: _ChannelSlot) -> None:
         with slot.lock:
-            same_line = new_ssrc == ssrc and granted == slot.encoding
+            pr = slot.pending_restore
+            if pr is None:
+                return
+            slot.pending_restore = None
+            new_ssrc = pr.channel_info.ssrc
+            same_line = (new_ssrc == pr.old_ssrc
+                         and pr.granted_encoding == slot.encoding)
             assembler = slot.delivery()
             assembler.flush(slot.quality, slot.emit)
             if not same_line:
@@ -875,29 +941,14 @@ class MultiStream:
                 slot.enc_confirms = 0
                 slot.enc_mismatches = 0
                 slot.enc_verified = False
-            if new_ssrc != ssrc:
-                self._slots.pop(ssrc, None)
+            if new_ssrc != pr.old_ssrc:
+                if self._slots.get(pr.old_ssrc) is slot:
+                    del self._slots[pr.old_ssrc]
                 self._slots[new_ssrc] = slot
-            slot.channel_info = channel_info
-            slot.encoding = granted
-            slot.dropped = False
-            # Restart the silence clock: left at the last packet before the
-            # outage, it made the next health check drop the channel again,
-            # once a second until packets returned.  The restored channel
-            # gets a full drop_timeout_sec to deliver.
-            slot.last_packet_time = now
+            slot.channel_info = pr.channel_info
+            slot.encoding = pr.granted_encoding
             slot.last_gaps = slot.resequencer.stats.gaps_detected
-            slot.gap_storm_secs = 0.0
-            slot.last_output_time = 0.0
-
-        logger.info(
-            f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz restored "
-            f"(SSRC={new_ssrc}, "
-            f"{'same line' if same_line else EPOCH_CHANNEL_RECREATED})"
-        )
-        callback = slot.on_stream_restored
-        if callback:
-            try:
-                callback(channel_info)
-            except Exception:
-                logger.exception("Error in on_stream_restored callback")
+        logger.debug(
+            "MultiStream: %.3f MHz restore applied (SSRC=%d, %s)",
+            slot.frequency_hz / 1e6, new_ssrc,
+            "same line" if same_line else EPOCH_CHANNEL_RECREATED)

@@ -225,6 +225,7 @@ def test_multistream_restore_rebases_gap_positions():
     d.m._control = Control()
     feed(d, [T0 + k * N for k in range(6)])
     d.m._attempt_restore(7, d.slot)
+    d.m._apply_pending_restores()       # the receive side applies it (R11)
     assert d.m._slots == {8: d.slot}
     assert d.slot.resequencer.cumulative_samples == 0
     d.got.clear()

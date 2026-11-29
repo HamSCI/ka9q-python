@@ -1,7 +1,9 @@
 """MultiStream lifecycle (3.31 contract, Task 5).
 
 The health monitor runs one pass per _health_check(now), with host times
-passed in, so drops and restores happen at chosen moments.  Synthetic RTP
+passed in, so drops and restores happen at chosen moments.  A restore the
+monitor posts takes effect when the receive side applies it
+(_apply_pending_restores; the next datagram does so too, ruling R11).  Synthetic RTP
 datagrams go in through _handle_datagram with explicit arrival times.
 Every sample's value is its true RTP index + 1, so a zero marks a fill and
 any delivered sample can be checked against its label.
@@ -62,6 +64,11 @@ class Rig:
             on_stream_restored=self.restored.append,
         )
 
+    def restore(self, now):
+        """One monitor pass, then the receive side applies what it posted."""
+        self.m._health_check(now)
+        self.m._apply_pending_restores()
+
     def slot(self, ssrc=7):
         return self.m._slots[ssrc]
 
@@ -120,7 +127,7 @@ def test_a_new_ssrc_on_restore_opens_channel_recreated():
         r.send(k, T0 + k * N)
     old_reseq = r.slot().resequencer
     r.m._handle_drop(7, r.slot(), "test")
-    r.m._health_check(H0 + 2.0)
+    r.restore(H0 + 2.0)
     assert list(r.m._slots) == [8]
     assert r.slot(8).resequencer is not old_reseq
     before = len(r.got)
@@ -155,7 +162,7 @@ def test_a_changed_encoding_on_restore_opens_channel_recreated():
         r.send(k, T0 + k * N)
     old_reseq = r.slot().resequencer
     r.m._handle_drop(7, r.slot(), "test")
-    r.m._health_check(H0 + 2.0)
+    r.restore(H0 + 2.0)
     slot = r.slot()
     assert slot.encoding == 1
     assert slot.resequencer is not old_reseq
@@ -215,7 +222,11 @@ def test_the_pending_batch_is_delivered_not_discarded_on_restore():
     seen_at_restore = []
     r.slot().on_stream_restored = lambda ci: seen_at_restore.append(r.samples())
     r.m._health_check(H0 + 2.0)
-    assert seen_at_restore == [pending]
+    # restored fires on ensure_channel success; the batch goes out when the
+    # receive side applies the restore, not on the monitor thread.
+    assert seen_at_restore == [0]
+    assert r.got == []
+    r.m._apply_pending_restores()
     assert r.samples() == pending
     assert r.got[0][1].epoch == 1
     check_labels(r.got)
@@ -275,9 +286,9 @@ def test_restore_holds_no_lock_over_ensure_channel_or_callbacks():
     assert held == {"ensure": False, "restored": False}
 
 
-def test_restore_swaps_under_the_slot_lock():
-    """While the receive path holds the slot's lock (mid-packet), a
-    restore waits before it flushes and swaps."""
+def test_applying_a_restore_waits_for_the_slot_lock():
+    """While a packet holds the slot's lock, the apply waits before it
+    flushes and swaps."""
     new = dataclasses.replace(_channel(), ssrc=8)
     r = Rig(new, deliver_interval=100)
     for k in range(6):
@@ -285,8 +296,10 @@ def test_restore_swaps_under_the_slot_lock():
     slot = r.slot()
     old = slot.resequencer
     r.m._handle_drop(7, slot, "test")
+    r.m._health_check(H0 + 2.0)                 # posts the restore
+    assert slot.resequencer is old and r.got == []
     slot.lock.acquire()
-    t = threading.Thread(target=r.m._health_check, args=(H0 + 2.0,))
+    t = threading.Thread(target=r.m._apply_pending_restores)
     t.start()
     t.join(0.2)
     try:
@@ -296,3 +309,60 @@ def test_restore_swaps_under_the_slot_lock():
         slot.lock.release()
     t.join(5.0)
     assert slot.resequencer is not old and r.got
+
+
+# ── R11: on_samples runs only on the receive side ──
+
+def test_on_samples_never_runs_on_the_monitor_thread():
+    """The monitor posts the restore and fires on_stream_restored; the
+    flush, the swap and every on_samples call happen on the thread that
+    applies it (the receive thread)."""
+    new = dataclasses.replace(_channel(), ssrc=8)
+    r = Rig(new, deliver_interval=100)
+    threads, restored_on = [], []
+    r.slot().on_samples = lambda s, q: (
+        threads.append(threading.current_thread().name),
+        r.got.append((s.copy(), q)))
+    r.slot().on_stream_restored = lambda ci: restored_on.append(
+        threading.current_thread().name)
+    for k in range(6):
+        r.send(k, T0 + k * N)
+    r.m._handle_drop(7, r.slot(), "test")
+
+    monitor = threading.Thread(target=r.m._health_check, args=(H0 + 2.0,),
+                               name="MultiStream-Health")
+    monitor.start()
+    monitor.join(5.0)
+    assert restored_on == ["MultiStream-Health"]
+    assert threads == [] and r.got == []
+
+    def receive():
+        r.m._apply_pending_restores()
+        T1 = T0 + 123_457
+        for k in range(150):
+            r.send(k, T1 + k * N, ssrc=8)       # a packet on the new SSRC
+
+    rx = threading.Thread(target=receive, name="MultiStream-Recv")
+    rx.start()
+    rx.join(5.0)
+    assert threads and set(threads) == {"MultiStream-Recv"}
+    assert r.got[-1][1].epoch_reason == EPOCH_CHANNEL_RECREATED
+
+
+def test_a_packet_on_the_new_ssrc_applies_the_posted_restore():
+    """Before the apply, the slot sits under its old SSRC; the first
+    datagram on the new SSRC applies the restore and finds the slot."""
+    new = dataclasses.replace(_channel(), ssrc=8)
+    r = Rig(new, deliver_interval=1)
+    for k in range(6):
+        r.send(k, T0 + k * N)
+    r.m._handle_drop(7, r.slot(), "test")
+    r.m._health_check(H0 + 2.0)
+    assert list(r.m._slots) == [7]              # posted, not applied
+    T1 = T0 + 123_457
+    for k in range(6):
+        r.send(k, T1 + k * N, ssrc=8)
+    assert list(r.m._slots) == [8]
+    assert r.slot(8).quality.rtp_packets_received == 12
+    assert 8 not in r.m._unknown_ssrcs
+    assert r.got[-1][1].epoch == 2
