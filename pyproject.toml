@@ -51,7 +51,7 @@ Repository = "https://github.com/HamSCI/ka9q-python"
 Issues = "https://github.com/HamSCI/ka9q-python/issues"
 
 [tool.setuptools]
-packages = ["ka9q"]
+packages = ["ka9q", "ka9q.testing"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
