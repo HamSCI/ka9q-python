@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.30.0 (2026-11-29)
 
 ### Fixed
 
@@ -12,6 +12,9 @@
   cycle boundary, the foreign traffic filled the 32 MB receive buffer and
   5 313 datagrams were dropped in two seconds. The socket now clears
   `IP_MULTICAST_ALL`.
+  On AC0G-B2, a client-only host reading two radiods, the fix cut the
+  kernel's receive drops from 1.64 M to 65 k per minute, and the wspr and
+  psk recorders' resequencer gaps fell from 100-340 to 0 per 10 minutes.
 
 ## 3.29.0 (2026-11-27)
 
