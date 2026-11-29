@@ -320,14 +320,16 @@ def test_radiodstream_keeps_gaps_from_a_call_with_no_output():
     rs = _radiod_stream(batches, deliver_interval_packets=1)
     gap = GapEvent(source=GapSource.NETWORK_LOSS, position_samples=0,
                    duration_samples=0, timestamp_utc="", packets_affected=0)
-    real = rs.resequencer.process_packet
-    answers = iter([(None, [gap])])
-    rs.resequencer.process_packet = lambda p: next(answers, None) or real(p)
+    real = rs.resequencer.process_packet_pieces
+    answers = iter([([], [gap])])
+    rs.resequencer.process_packet_pieces = \
+        lambda p: next(answers, None) or real(p)
     rs._process_packet(_rtp(0, T0, _vals(0, T0)))       # no output, one gap
-    rs.resequencer.process_packet = real
+    rs.resequencer.process_packet_pieces = real
     rs._process_packet(_rtp(0, T0, _vals(0, T0)))
     rs._process_packet(_rtp(1, T0 + N, _vals(1, T0 + N)))
-    assert any(g is gap for _, q in batches for g in q.batch_gaps)
+    # The assembler delivers a copy of the event, placed in its delivery.
+    assert any(g == gap for _, q in batches for g in q.batch_gaps)
 
 
 def test_radiodstream_zero_block_gap_lands_with_its_zeros():

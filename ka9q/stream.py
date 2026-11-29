@@ -38,7 +38,9 @@ from typing import Optional, Callable, List
 
 from .types import DemodType
 
+from ._delivery import DeliveryAssembler
 from ._multicast import join_multicast_all_interfaces
+from ._rxstamp import enable_rx_timestamps, recv_stamped
 from .discovery import ChannelInfo
 from .rtp_recorder import RTPHeader, parse_rtp_header, rtp_to_utc
 from .resequencer import PacketResequencer, RTPPacket
@@ -352,16 +354,23 @@ class RadiodStream:
         
         # Quality tracking
         self.quality = StreamQuality()
-        
-        # Sample accumulator for batched delivery.  In raw_payloads mode the
-        # entries are `bytes` (one RTP payload each) instead of arrays.
-        self._sample_buffer: List[np.ndarray] = []
+        # Mirrors quality.first_rtp_timestamp (the assembler re-bases it at
+        # an interruption); None until the first packet.
+        self._first_rtp_timestamp: Optional[int] = None
+
+        # Batches resequencer emissions into deliveries (see ka9q._delivery).
+        self._assembler = DeliveryAssembler(channel.sample_rate,
+                                            deliver_interval_packets)
+
+        # raw_payloads mode only: opaque codec frames (one RTP payload
+        # each) bypass the resequencer and the assembler, and batch here.
+        self._sample_buffer: List[bytes] = []
         self._gap_buffer: List[GapEvent] = []
-        self._pending_rtp_start = None
         self._packets_since_delivery = 0
         
         # Socket and threading
         self._socket: Optional[socket.socket] = None
+        self._rx_stamped = False   # SO_TIMESTAMPNS took on the socket
         self._running = False
         self._thread: Optional[threading.Thread] = None
         
@@ -397,10 +406,12 @@ class RadiodStream:
         )
         
         # Track first RTP timestamp
-        self._first_rtp_timestamp: Optional[int] = None
+        self._first_rtp_timestamp = None
         
-        # Reset resequencer
+        # Reset resequencer and assembler: a fresh stream from sample 0.
         self.resequencer.reset()
+        self._assembler = DeliveryAssembler(self.channel.sample_rate,
+                                            self.deliver_interval_packets)
         
         # Start receive thread
         self._running = True
@@ -434,15 +445,13 @@ class RadiodStream:
         if self.raw_payloads:
             self._deliver_samples()
         else:
-            # flush() stops before a STREAM_INTERRUPTION; each further
-            # call returns the next chunk.  Route every chunk the way a
-            # live packet's output goes, so a break still splits batches,
-            # re-bases the anchor and counts its gaps.
+            # flush_pieces() stops before a STREAM_INTERRUPTION; each
+            # further call returns the next chunk.  Route every chunk the
+            # way a live packet's output goes, so a break still splits
+            # batches, re-bases the anchor and counts its gaps.
             for _ in range(len(self.resequencer.buffer) + 1):
-                final_samples, final_gaps = self.resequencer.flush()
-                self._route_output(
-                    final_samples if len(final_samples) > 0 else None,
-                    final_gaps)
+                pieces, final_gaps = self.resequencer.flush_pieces()
+                self._route_output(pieces, final_gaps)
                 if not self.resequencer.pending:
                     break
             # Deliver the pending batch even when flush added nothing.
@@ -551,6 +560,10 @@ class RadiodStream:
         # Timeout for periodic running check
         sock.settimeout(1.0)
 
+        # Kernel receive times feed the resequencer's gap plausibility
+        # check (see ka9q._rxstamp).
+        self._rx_stamped = enable_rx_timestamps(sock)
+
         return sock
     
     def _receive_loop(self):
@@ -571,8 +584,9 @@ class RadiodStream:
                     self._consecutive_errors = 0
                 
                 # Receive packet
-                data, addr = self._socket.recvfrom(8192)
-                self._process_packet(data)
+                data, arrival = recv_stamped(self._socket, 8192,
+                                             self._rx_stamped)
+                self._process_packet(data, arrival)
                 self._consecutive_errors = 0  # Reset on successful receive
                 
             except socket.timeout:
@@ -621,8 +635,15 @@ class RadiodStream:
                 pass
             self._socket = None
     
-    def _process_packet(self, data: bytes):
-        """Process a received RTP packet."""
+    def _process_packet(self, data: bytes, arrival: Optional[float] = None):
+        """Process a received RTP packet.
+
+        `arrival` is its receive time in time.monotonic() seconds (the
+        receive loop passes the kernel's stamp), which only judges whether
+        an RTP gap is plausible and never labels a sample.  None leaves
+        gaps unjudged: a direct caller that knows no receive time gets
+        today's fills rather than a read time that would misjudge them.
+        """
         # Fast SSRC peek BEFORE the full RTP parse.  radiod commonly
         # publishes many channels onto one shared data multicast group,
         # so this single socket sees every channel's packets — tens of
@@ -693,11 +714,12 @@ class RadiodStream:
             ssrc=header.ssrc,
             samples=samples,
             wallclock=wallclock,
+            arrival=arrival,
         )
         
         # Process through resequencer
-        output_samples, gap_events = self.resequencer.process_packet(packet)
-        self._route_output(output_samples, gap_events)
+        pieces, gap_events = self.resequencer.process_packet_pieces(packet)
+        self._route_output(pieces, gap_events)
 
         # Update timing
         if wallclock:
@@ -705,37 +727,27 @@ class RadiodStream:
                 wallclock, tz=timezone.utc
             ).isoformat()
 
-    def _route_output(self, output_samples, gap_events) -> None:
-        """Accumulate one resequencer emission into the pending batch."""
-        if output_samples is not None and any(
-                g.source is GapSource.STREAM_INTERRUPTION for g in gap_events):
-            # The resequencer could not fill this gap, and the chunk opens
-            # at the post-gap packet.  Deliver what came before as its own
-            # batch, then re-base the anchor so that first_rtp_timestamp +
-            # total_samples_delivered still names the next sample's RTP.
-            self._deliver_samples()
-            self.quality.first_rtp_timestamp = (
-                self.resequencer.last_chunk_rtp_start
-                - self.quality.total_samples_delivered) & 0xFFFFFFFF
+    def _route_output(self, pieces, gap_events) -> None:
+        """Hand one resequencer emission (pieces, gaps) to the assembler,
+        which batches, splits at an interruption, re-bases
+        quality.first_rtp_timestamp and keeps gap events even from a call
+        with no samples."""
+        # The resequencer's packet counters ride on every delivery, as
+        # before 3.31 (the assembler keeps the sample counters).
+        stats = self.resequencer.stats
+        self.quality.rtp_packets_lost = stats.gaps_detected
+        self.quality.rtp_packets_resequenced = stats.packets_resequenced
+        self.quality.rtp_packets_duplicate = stats.packets_duplicate
+        self.quality.rtp_packets_late = stats.packets_late
+        self._assembler.add(pieces, gap_events,
+                            self.resequencer.last_chunk_rtp_start,
+                            self.quality, self._emit)
+        self._first_rtp_timestamp = self.quality.first_rtp_timestamp
 
-        # Keep gap events even from a call that produced no output.
-        self._gap_buffer.extend(gap_events)
-        for gap in gap_events:
-            self.quality.total_gap_events += 1
-            self.quality.total_gaps_filled += gap.duration_samples
-
-        # Accumulate output
-        if output_samples is not None:
-            if not self._sample_buffer:
-                # First chunk of the batch: its true first-sample RTP
-                # labels the whole delivered batch.
-                self._pending_rtp_start = self.resequencer.last_chunk_rtp_start
-            self._sample_buffer.append(output_samples)
-            self._packets_since_delivery += 1
-            
-            # Deliver if we've accumulated enough
-            if self._packets_since_delivery >= self.deliver_interval_packets:
-                self._deliver_samples()
+    def _emit(self, samples: np.ndarray, quality: StreamQuality) -> None:
+        """Hand one delivery to the caller's callback, if any."""
+        if self.on_samples:
+            self.on_samples(samples, quality)
     
     def _parse_samples(self, payload: bytes) -> Optional[np.ndarray]:
         """Parse samples from RTP payload based on channel encoding."""
@@ -750,62 +762,61 @@ class RadiodStream:
         packet never reaches the resequencer, which zero-fills whatever
         span is missing (NETWORK_LOSS) and counts that span once.
         """
+        if self.raw_payloads:
+            gap = GapEvent(
+                source=GapSource.EMPTY_PAYLOAD,
+                position_samples=self.quality.total_samples_delivered,
+                duration_samples=0,
+                timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                packets_affected=1,
+            )
+            self._gap_buffer.append(gap)
+            self.quality.total_gap_events += 1
+            return
+        # Sample streams: the event sits where the resequencer's output
+        # stands now, in its own count, like any resequencer event; the
+        # assembler counts it when it delivers it.
         gap = GapEvent(
             source=GapSource.EMPTY_PAYLOAD,
-            position_samples=self.quality.total_samples_delivered,
+            position_samples=self.resequencer.cumulative_samples,
             duration_samples=0,
             timestamp_utc=datetime.now(timezone.utc).isoformat(),
             packets_affected=1,
         )
-        self._gap_buffer.append(gap)
-        self.quality.total_gap_events += 1
+        self._assembler.add([], [gap], None, self.quality, self._emit)
     
     def _deliver_samples(self):
-        """Deliver accumulated samples to callback."""
+        """Deliver everything pending to the callback: the assembler's
+        buffered samples, or in raw_payloads mode the batched frames."""
+        if not self.raw_payloads:
+            self._assembler.flush(self.quality, self._emit)
+            return
         if not self._sample_buffer:
             return
         
-        # Combine samples.  Opaque codec frames stay a list of bytes — they
-        # have no numeric representation to concatenate — and their "sample"
-        # count is a frame count.
-        if self.raw_payloads:
-            samples = list(self._sample_buffer)
-            n_units = len(samples)
-        else:
-            samples = np.concatenate(self._sample_buffer)
-            n_units = len(samples)
+        # Opaque codec frames stay a list of bytes — they have no numeric
+        # representation to concatenate — and their "sample" count is a
+        # frame count.
+        samples = list(self._sample_buffer)
+        n_units = len(samples)
         gaps = list(self._gap_buffer)
         
         # Update quality for this batch
         batch_start = self.quality.total_samples_delivered
         self.quality.batch_start_sample = batch_start
-        self.quality.delivered_rtp_start = self._pending_rtp_start
+        self.quality.delivered_rtp_start = None
         self.quality.batch_samples_delivered = n_units
         self.quality.batch_gaps = gaps
         self.quality.total_samples_delivered += n_units
         
-        if self.raw_payloads:
-            # One delivered unit per RTP packet, so "expected" is the packet
-            # count.  Resequencer stats stay zero: it never ran.
-            self.quality.total_samples_expected = self.quality.rtp_packets_received
-        else:
-            # Update expected samples (based on actual payload samples per packet)
-            self.quality.total_samples_expected = (
-                self.quality.rtp_packets_received * self._payload_samples_per_packet
-            )
-            
-            # Update RTP loss stats from resequencer
-            reseq_stats = self.resequencer.get_stats()
-            self.quality.rtp_packets_lost = reseq_stats.get('gaps_detected', 0)
-            self.quality.rtp_packets_resequenced = reseq_stats.get('packets_resequenced', 0)
-            self.quality.rtp_packets_duplicate = reseq_stats.get('packets_duplicate', 0)
-            self.quality.rtp_packets_late = reseq_stats.get('packets_late', 0)
+        # One delivered unit per RTP packet, so "expected" is the packet
+        # count.  Resequencer stats stay zero: it never ran.
+        self.quality.total_samples_expected = self.quality.rtp_packets_received
         
         # Clear buffers
         self._sample_buffer = []
         self._gap_buffer = []
         self._packets_since_delivery = 0
-        self._pending_rtp_start = None
         
         # Deliver to callback
         if self.on_samples:

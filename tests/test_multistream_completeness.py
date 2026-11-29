@@ -19,6 +19,10 @@ completeness lines reading `completeness=100.0%`.
 
 Gap fills keep the sample count whole, so `expected` tracks `delivered`
 and the loss is carried entirely by `total_gaps_filled`.
+
+Since 3.31 the slot's DeliveryAssembler keeps these counters; the tests
+route each packet's samples (and any gap at its true stream offset)
+through MultiStream._route_output.
 """
 import numpy as np
 
@@ -51,7 +55,7 @@ def test_a_clean_stream_reports_full_completeness():
     m = MultiStream(control=None)
     slot = _slot()
     for k in range(4):
-        m._account_delivery(slot, _pkt(k, 1000 + k * N).samples, [])
+        m._route_output(slot, _pkt(k, 1000 + k * N).samples, [])
 
     assert slot.quality.completeness_pct == 100.0
 
@@ -61,13 +65,13 @@ def test_gap_filled_samples_are_subtracted_from_completeness():
     from ka9q.stream_quality import GapEvent, GapSource
     m = MultiStream(control=None)
     slot = _slot()
-    gap = GapEvent(source=GapSource.NETWORK_LOSS, position_samples=0,
+    gap = GapEvent(source=GapSource.NETWORK_LOSS, position_samples=3 * N,
                    duration_samples=N, timestamp_utc="", packets_affected=1)
 
     # 3 real packets delivered, plus one packet's worth of gap fill.
     for k in range(3):
-        m._account_delivery(slot, _pkt(k, 1000 + k * N).samples, [])
-    m._account_delivery(slot, _pkt(3, 1000 + 3 * N).samples, [gap])
+        m._route_output(slot, _pkt(k, 1000 + k * N).samples, [])
+    m._route_output(slot, _pkt(3, 1000 + 3 * N).samples, [gap])
 
     # 4 packets' worth delivered, one of them synthetic => 75%.
     assert slot.quality.completeness_pct == 75.0
@@ -80,6 +84,6 @@ def test_completeness_cannot_silently_stay_at_100_when_everything_is_filled():
     gap = GapEvent(source=GapSource.RADIOD_BLOCK_DROP, position_samples=0,
                    duration_samples=N, timestamp_utc="", packets_affected=1)
 
-    m._account_delivery(slot, _pkt(0, 1000).samples, [gap])
+    m._route_output(slot, _pkt(0, 1000).samples, [gap])
 
     assert slot.quality.completeness_pct == 0.0

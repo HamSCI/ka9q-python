@@ -9,9 +9,9 @@ their own socket on the same multicast group, causing the kernel to
 copy every packet N times. MultiStream uses ONE socket and ONE
 receive thread regardless of channel count.
 
-Each channel gets its own PacketResequencer, StreamQuality, and
-sample callback — the per-channel interface is identical to
-ManagedStream/RadiodStream.
+Each channel gets its own PacketResequencer, DeliveryAssembler,
+StreamQuality, and sample callback — the per-channel interface is
+identical to ManagedStream/RadiodStream.
 
 Usage:
     from ka9q import MultiStream, RadiodControl
@@ -45,17 +45,19 @@ import struct
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Set
 
 import numpy as np
 
+from ._delivery import DeliveryAssembler
+from ._rxstamp import enable_rx_timestamps, recv_stamped
 from .discovery import ChannelInfo
 from .resequencer import PacketResequencer, RTPPacket
 from .rtp_recorder import RTPHeader, parse_rtp_header, rtp_to_utc
 from .stream import ENCODING_SAMPLE_BYTES, SampleCallback, parse_rtp_samples
-from .stream_quality import GapEvent, GapSource, StreamQuality
+from .stream_quality import StreamQuality
 
 logger = logging.getLogger(__name__)
 
@@ -78,17 +80,19 @@ class _ChannelSlot:
     on_samples: Optional[SampleCallback]
     on_stream_dropped: Optional[Callable]
     on_stream_restored: Optional[Callable]
-    sample_buffer: List[np.ndarray] = field(default_factory=list)
-    gap_buffer: List[GapEvent] = field(default_factory=list)
-    packets_since_delivery: int = 0
-    pending_rtp_start: object = None   # first-sample RTP of the pending batch
     deliver_interval: int = 10
+    # Batches the resequencer's emissions into deliveries (see
+    # ka9q._delivery).  Built on first use (delivery()), so it takes the
+    # slot's deliver_interval and sample_rate as they stand then.
+    assembler: Optional[DeliveryAssembler] = None
     last_packet_time: float = 0.0
     # Time of the last resequencer OUTPUT.  Packets can keep arriving while
     # nothing comes out (a wedged resequencer); raw receipt alone would
     # call that slot healthy.
     last_output_time: float = 0.0
     dropped: bool = False
+    # Mirrors quality.first_rtp_timestamp (the assembler re-bases it at an
+    # interruption); None until the first packet.
     first_rtp_timestamp: Optional[int] = None
     lifetime: Optional[int] = None
     # Creation-time settings that _attempt_restore must re-send in full.
@@ -112,6 +116,19 @@ class _ChannelSlot:
     enc_confirms: int = 0
     enc_mismatches: int = 0
     enc_verified: bool = False
+
+    def delivery(self) -> DeliveryAssembler:
+        """The slot's DeliveryAssembler, built on first use."""
+        if self.assembler is None:
+            self.assembler = DeliveryAssembler(self.sample_rate,
+                                               self.deliver_interval)
+        return self.assembler
+
+    def emit(self, samples: np.ndarray, quality: StreamQuality) -> None:
+        """Hand one delivery to the caller's callback, if any."""
+        callback = self.on_samples
+        if callback is not None:
+            callback(samples, quality)
 
 
 class MultiStream:
@@ -157,6 +174,7 @@ class MultiStream:
         self._port: Optional[int] = None
 
         self._socket: Optional[socket.socket] = None
+        self._rx_stamped = False   # SO_TIMESTAMPNS took on the socket
         self._running = False
         self._receive_thread: Optional[threading.Thread] = None
         self._monitor_thread: Optional[threading.Thread] = None
@@ -325,8 +343,7 @@ class MultiStream:
             slot.on_samples = None
             slot.on_stream_dropped = None
             slot.on_stream_restored = None
-            slot.sample_buffer.clear()
-            slot.gap_buffer.clear()
+            slot.assembler = None      # frees any buffered samples
             removed.append(ssrc)
         if removed:
             logger.info(
@@ -397,11 +414,12 @@ class MultiStream:
         # Flush all resequencers
         for ssrc, slot in self._slots.items():
             try:
-                # flush() stops before a STREAM_INTERRUPTION; each further
-                # call returns the next chunk, routed like live output.
+                # flush_pieces() stops before a STREAM_INTERRUPTION; each
+                # further call returns the next chunk, routed like live
+                # output.
                 for _ in range(len(slot.resequencer.buffer) + 1):
-                    final_samples, final_gaps = slot.resequencer.flush()
-                    self._route_output(slot, final_samples, final_gaps)
+                    pieces, final_gaps = slot.resequencer.flush_pieces()
+                    self._route_output(slot, pieces, final_gaps)
                     if not slot.resequencer.pending:
                         break
                 # Deliver the pending batch even when flush added nothing.
@@ -484,6 +502,9 @@ class MultiStream:
                 self._multicast_address, ", ".join(joined),
             )
         sock.settimeout(1.0)
+        # Kernel receive times feed the resequencer's gap plausibility
+        # check (see ka9q._rxstamp).
+        self._rx_stamped = enable_rx_timestamps(sock)
         return sock
 
     # ── receive loop (hot path) ──
@@ -491,103 +512,106 @@ class MultiStream:
     def _receive_loop(self) -> None:
         while self._running:
             try:
-                data, addr = self._socket.recvfrom(8192)
+                data, arrival = recv_stamped(self._socket, 8192,
+                                             self._rx_stamped)
             except socket.timeout:
                 continue
             except OSError:
                 if self._running:
                     logger.error("MultiStream socket error", exc_info=True)
                 break
+            self._handle_datagram(data, arrival=arrival)
 
-            if len(data) < 12:
-                continue
+    def _handle_datagram(self, data: bytes, now: Optional[float] = None,
+                         arrival: Optional[float] = None) -> None:
+        """Route one received datagram to its slot.
 
-            # Fast SSRC peek before full header parse
-            ssrc = struct.unpack_from("!I", data, 8)[0]
-            slot = self._slots.get(ssrc)
-            if slot is None:
-                if ssrc not in self._unknown_ssrcs:
-                    self._unknown_ssrcs.add(ssrc)
-                    logger.debug(f"MultiStream: unknown SSRC {ssrc}")
-                continue
+        `now` (default time.time()) stamps the slot's last_packet_time for
+        the health monitor; `arrival` (default time.monotonic()) is the
+        datagram's receive time, which only judges whether an RTP gap is
+        plausible and never labels a sample.
+        """
+        if len(data) < 12:
+            return
 
-            # Full header parse
-            header = parse_rtp_header(data)
-            if header is None:
-                continue
+        # Fast SSRC peek before full header parse
+        ssrc = struct.unpack_from("!I", data, 8)[0]
+        slot = self._slots.get(ssrc)
+        if slot is None:
+            if ssrc not in self._unknown_ssrcs:
+                self._unknown_ssrcs.add(ssrc)
+                logger.debug(f"MultiStream: unknown SSRC {ssrc}")
+            return
 
-            slot.last_packet_time = time.time()
-            # The first packet arms the output timer too, so a slot whose
-            # packets arrive but never come out still trips it.
-            if slot.last_output_time == 0.0:
-                slot.last_output_time = slot.last_packet_time
-            slot.quality.rtp_packets_received += 1
+        # Full header parse
+        header = parse_rtp_header(data)
+        if header is None:
+            return
 
-            if slot.first_rtp_timestamp is None:
-                slot.first_rtp_timestamp = header.timestamp
-                slot.quality.first_rtp_timestamp = header.timestamp
-            slot.quality.last_rtp_timestamp = header.timestamp
+        slot.last_packet_time = time.time() if now is None else now
+        # The first packet arms the output timer too, so a slot whose
+        # packets arrive but never come out still trips it.
+        if slot.last_output_time == 0.0:
+            slot.last_output_time = slot.last_packet_time
+        slot.quality.rtp_packets_received += 1
 
-            # Extract payload
-            header_len = 12 + (4 * header.csrc_count)
-            payload = data[header_len:]
-            if not payload:
-                continue
+        if slot.first_rtp_timestamp is None:
+            slot.first_rtp_timestamp = header.timestamp
+            slot.quality.first_rtp_timestamp = header.timestamp
+        slot.quality.last_rtp_timestamp = header.timestamp
 
-            # Cross-check the granted encoding against the wire before
-            # trusting it (B4 2026-07-24: stale ChannelInfo grant during a
-            # channel-creation burst froze S16 while radiod streamed F32).
-            if not slot.enc_verified and not header.padding:
-                self._verify_slot_encoding(slot, header, len(payload))
+        # Extract payload
+        header_len = 12 + (4 * header.csrc_count)
+        payload = data[header_len:]
+        if not payload:
+            return
 
-            # Parse samples
-            samples = parse_rtp_samples(payload, slot.encoding, slot.is_iq)
-            if samples is None:
-                continue
+        # Cross-check the granted encoding against the wire before
+        # trusting it (B4 2026-07-24: stale ChannelInfo grant during a
+        # channel-creation burst froze S16 while radiod streamed F32).
+        if not slot.enc_verified and not header.padding:
+            self._verify_slot_encoding(slot, header, len(payload))
 
-            # Wallclock
-            wallclock = rtp_to_utc(header.timestamp, slot.channel_info)
+        # Parse samples
+        samples = parse_rtp_samples(payload, slot.encoding, slot.is_iq)
+        if samples is None:
+            return
 
-            # Resequencer
-            packet = RTPPacket(
-                sequence=header.sequence,
-                timestamp=header.timestamp,
-                ssrc=header.ssrc,
-                samples=samples,
-                wallclock=wallclock,
-            )
-            output, gaps = slot.resequencer.process_packet(packet)
-            self._route_output(slot, output, gaps)
+        # Wallclock
+        wallclock = rtp_to_utc(header.timestamp, slot.channel_info)
+
+        # Resequencer
+        packet = RTPPacket(
+            sequence=header.sequence,
+            timestamp=header.timestamp,
+            ssrc=header.ssrc,
+            samples=samples,
+            wallclock=wallclock,
+            arrival=time.monotonic() if arrival is None else arrival,
+        )
+        pieces, gaps = slot.resequencer.process_packet_pieces(packet)
+        self._route_output(slot, pieces, gaps)
 
     def _route_output(self, slot: _ChannelSlot, output, gaps) -> None:
-        """Accumulate one resequencer emission into the slot's batch."""
-        if output is not None and len(output) > 0 and any(
-                g.source is GapSource.STREAM_INTERRUPTION for g in gaps):
-            # The resequencer could not fill this gap, and the chunk opens
-            # at the post-gap packet.  Deliver what came before as its own
-            # batch, then re-base the anchor so that first_rtp_timestamp +
-            # total_samples_delivered still names the next sample's RTP.
-            self._deliver(slot)
-            rebased = (slot.resequencer.last_chunk_rtp_start
-                       - slot.quality.total_samples_delivered) & 0xFFFFFFFF
-            slot.first_rtp_timestamp = rebased
-            slot.quality.first_rtp_timestamp = rebased
+        """Hand one resequencer emission to the slot's DeliveryAssembler.
 
-        # Harvest gaps unconditionally, even from a call that produced no
-        # output; collecting only inside the branch below once discarded a
-        # radiod zero-block marker, and the stall went silent one layer
-        # further up.
-        slot.gap_buffer.extend(gaps)
-
-        if output is not None and len(output) > 0:
+        `output` is a list of pieces (process_packet_pieces/flush_pieces);
+        a legacy array (process_packet/flush) or None is accepted too.
+        The assembler batches, splits at an interruption, re-bases
+        quality.first_rtp_timestamp and keeps gap events even from a call
+        with no samples.
+        """
+        if output is None:
+            pieces = []
+        elif isinstance(output, np.ndarray):
+            pieces = [output] if len(output) else []
+        else:
+            pieces = output
+        if pieces:
             slot.last_output_time = time.time()
-            if not slot.sample_buffer:
-                slot.pending_rtp_start = slot.resequencer.last_chunk_rtp_start
-            slot.sample_buffer.append(output)
-            slot.packets_since_delivery += 1
-
-            if slot.packets_since_delivery >= slot.deliver_interval:
-                self._deliver(slot)
+        slot.delivery().add(pieces, gaps, slot.resequencer.last_chunk_rtp_start,
+                            slot.quality, slot.emit)
+        slot.first_rtp_timestamp = slot.quality.first_rtp_timestamp
 
     # ── encoding verification ──
 
@@ -673,56 +697,11 @@ class MultiStream:
     # ── delivery ──
 
     @staticmethod
-    def _account_delivery(slot: _ChannelSlot, combined, gaps) -> None:
-        """Book one delivered batch against the completeness counters.
-
-        `completeness_pct` computes
-        `(delivered - gaps_filled) / expected`, but MultiStream only ever
-        set `delivered`.  With `expected` left at 0 the property took its
-        early return and reported a hardcoded 100.0 no matter what was
-        lost — on every recorder built on MultiStream, which is all the
-        multiplexing ones.  AC0G-B4 2026-08-15 logged 42 gaps totalling
-        93,600 samples in 25 minutes while completeness read 100.0%.
-
-        Gap fills keep the sample count whole, so `expected` tracks
-        `delivered` and the loss is carried by `gaps_filled`.
-        """
-        n = len(combined)
-        slot.quality.total_samples_delivered += n
-        slot.quality.total_samples_expected += n
-        slot.quality.total_gaps_filled += sum(
-            g.duration_samples for g in gaps)
-
-    def _deliver(self, slot: _ChannelSlot) -> None:
-        if not slot.sample_buffer or slot.on_samples is None:
-            slot.sample_buffer.clear()
-            slot.gap_buffer.clear()
-            slot.packets_since_delivery = 0
-            slot.pending_rtp_start = None
-            return
-
-        combined = np.concatenate(slot.sample_buffer)
-        n = len(combined)
-
-        self._account_delivery(slot, combined, slot.gap_buffer)
-        slot.quality.batch_samples_delivered = n
-        slot.quality.batch_gaps = list(slot.gap_buffer)
-        slot.quality.sample_rate = slot.sample_rate
-        slot.quality.delivered_rtp_start = slot.pending_rtp_start
-
-        try:
-            # A copy: the slot's quality keeps changing (an interruption
-            # re-bases first_rtp_timestamp right after this delivery).
-            slot.on_samples(combined, slot.quality.copy())
-        except Exception:
-            logger.exception(
-                f"MultiStream: callback error for SSRC {slot.channel_info.ssrc}"
-            )
-
-        slot.sample_buffer.clear()
-        slot.gap_buffer.clear()
-        slot.packets_since_delivery = 0
-        slot.pending_rtp_start = None
+    def _deliver(slot: _ChannelSlot) -> None:
+        """Deliver everything the slot's assembler holds (stop, restore).
+        Counters (including total_samples_expected, which keeps
+        completeness_pct honest) are the assembler's."""
+        slot.delivery().flush(slot.quality, slot.emit)
 
     # ── health monitor ──
 
@@ -830,10 +809,14 @@ class MultiStream:
                 samples_per_packet=self._samples_per_packet,
                 sample_rate=slot.sample_rate,
             )
+            # Today a restore starts the slot afresh: new quality, and a
+            # new assembler (pending samples dropped, epoch 1 again).
             slot.quality = StreamQuality()
-            slot.sample_buffer.clear()
-            slot.gap_buffer.clear()
-            slot.packets_since_delivery = 0
+            assembler = DeliveryAssembler(slot.sample_rate,
+                                          slot.deliver_interval)
+            # The fresh resequencer counts positions from 0 (ruling R5).
+            assembler.resequencer_replaced()
+            slot.assembler = assembler
             slot.last_gaps = 0
             slot.gap_storm_secs = 0.0
             slot.last_output_time = 0.0

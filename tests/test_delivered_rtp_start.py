@@ -90,12 +90,10 @@ class TestMultiStreamDeliveredLabel(unittest.TestCase):
         slot.resequencer.process_packet(_pkt(0, 5000))
         out, gaps = slot.resequencer.process_packet(_pkt(1, 5060))
         assert out is not None
-        slot.pending_rtp_start = slot.resequencer.last_chunk_rtp_start
-        slot.sample_buffer.append(out)
-        m._deliver(slot)
+        m._route_output(slot, out, gaps)
         # First emission includes the initializing packet (ts 5000).
         self.assertEqual(got['label'], 5000)
-        self.assertIsNone(slot.pending_rtp_start)
+        self.assertEqual(got['n'], 120)
 
 
 if __name__ == "__main__":
