@@ -819,6 +819,11 @@ class MultiStream:
                 getattr(channel_info, 'encoding', 0) or slot.requested_encoding
             )
             slot.dropped = False
+            # Restart the silence clock: left at the last packet before the
+            # outage, it made the next health check drop the channel again,
+            # once a second until packets returned.  The restored channel
+            # gets a full drop_timeout_sec to deliver.
+            slot.last_packet_time = time.time()
             slot.first_rtp_timestamp = None
             slot.resequencer = PacketResequencer(
                 buffer_size=self._resequence_buffer_size,

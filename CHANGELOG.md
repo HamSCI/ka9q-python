@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.30.1 (2026-11-29)
+
+### Fixed
+
+- **MultiStream: a restore no longer drops the channel again at once.**
+  `_attempt_restore()` left `last_packet_time` at the last packet before the
+  outage, so the next health check saw more than `drop_timeout_sec` of silence
+  and dropped the restored channel again.  During any outage longer than 15 s,
+  every client got `on_stream_dropped` and `on_stream_restored` about once a
+  second, and radiod got an `ensure_channel` each time, until packets
+  returned.  A restore now restarts the silence clock, so the channel has a
+  full `drop_timeout_sec` to deliver.
+
 ## 3.30.0 (2026-11-29)
 
 ### Fixed

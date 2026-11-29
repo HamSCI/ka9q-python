@@ -88,3 +88,42 @@ def test_restore_resends_requested_not_granted_encoding():
     assert control.ensure_channel.call_args.kwargs["encoding"] == 4
     # and the slot keeps decoding with the (re-)granted wire encoding
     assert slot.encoding == 1
+
+
+def _run_monitor_ticks(multi, ticks, monkeypatch):
+    """Run the health monitor for ``ticks`` checks, with no real sleeping."""
+    import ka9q.multi_stream as ms
+    calls = {"n": 0}
+
+    def fake_sleep(_s):
+        calls["n"] += 1
+        if calls["n"] > ticks + 1:          # the 10 s start-up sleep, then one per tick
+            multi._running = False
+
+    monkeypatch.setattr(ms.time, "sleep", fake_sleep)
+    multi._running = True
+    multi._health_monitor_loop()
+
+
+def test_restore_restarts_the_silence_clock(monkeypatch):
+    """A restore must not be undone by the silence it just ended.
+
+    _attempt_restore() left last_packet_time at the last packet before the
+    outage, so the very next check saw more than drop_timeout_sec of silence
+    and dropped the channel again: during an outage longer than 15 s every
+    client was reset, and radiod re-asked, once a second.
+    """
+    import time as _time
+    multi, _ = _make_multi()
+    dropped, restored = [], []
+    multi.add_channel(**ADD_KWARGS,
+                      on_stream_dropped=dropped.append,
+                      on_stream_restored=restored.append)
+    slot = multi._slots[12345]
+    slot.last_packet_time = _time.time() - 60.0     # a minute of silence
+
+    _run_monitor_ticks(multi, 3, monkeypatch)       # drop, restore, then one more check
+
+    assert len(dropped) == 1, dropped
+    assert len(restored) == 1
+    assert not multi._slots[12345].dropped
