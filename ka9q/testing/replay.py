@@ -25,7 +25,8 @@ from ..multi_stream import MultiStream
 from ..stream_quality import StreamQuality
 from ..types import Encoding
 from .scenarios import (DEFAULT_START_RTP, DEFAULT_START_SEQUENCE,
-                        ChannelReaped, Packets, RadiodRestart, Repeat, RtpJump,
+                        ChannelReaped, GapStorm, Packets, RadiodRestart,
+                        Repeat, RtpJump,
                         Scenario, SequenceRestart, Silence, StartRtpNear)
 
 _M32 = 0xFFFFFFFF
@@ -78,6 +79,7 @@ class _FakeRadiod:
         self.muted = False
         self.clock_runs = True
         self.repeating = False
+        self.storming = False
         self.recreate_rtp = 0
 
     def channel_info(self) -> ChannelInfo:
@@ -117,7 +119,8 @@ class _FakeRadiod:
             return
         if self.clock_runs:
             self.seq = (self.seq + 1) & 0xFFFF
-            self.rtp = (self.rtp + samples_per_packet) & _M32
+            step = 2 if self.storming else 1
+            self.rtp = (self.rtp + step * samples_per_packet) & _M32
 
 
 def replay(scenario: Scenario, *, on_samples: Optional[Callable] = None,
@@ -192,6 +195,10 @@ def replay(scenario: Scenario, *, on_samples: Optional[Callable] = None,
             run(step.seconds)
             radiod.repeating = False
             radiod.advance(samples_per_packet)
+        elif isinstance(step, GapStorm):
+            radiod.storming = True
+            run(step.seconds)
+            radiod.storming = False
         elif isinstance(step, RadiodRestart):
             radiod.reachable = radiod.live = False
             run(step.down_seconds)

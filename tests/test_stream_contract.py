@@ -21,10 +21,10 @@ import pytest
 
 from ka9q._delivery import MAX_DELIVERY_SECONDS
 from ka9q.resequencer import PacketResequencer
-from ka9q.testing import (SCENARIOS, ChannelReaped, Packets, RadiodRestart,
-                          Repeat, ReplayResult,
-                          RtpJump, Scenario, SequenceRestart, Silence,
-                          expected_sample, replay)
+from ka9q.testing import (SCENARIOS, ChannelReaped, GapStorm, Packets,
+                          RadiodRestart, Repeat, ReplayResult, RtpJump,
+                          Scenario, SequenceRestart, Silence, expected_sample,
+                          replay)
 
 M32 = 0xFFFFFFFF
 RATE = 12_000
@@ -242,3 +242,26 @@ def test_a_quiet_re_ask_still_recreates_a_changed_channel():
                             RadiodRestart(10, same_ssrc=False), Packets(5)])
     assert (len(result.dropped), result.restored) == (1, 1), result.dropped
     assert reasons == ("start", "channel_recreated")
+
+
+# ── fix round 2 (R13): an outage ends when the monitor sees the slot healthy ──
+
+def test_a_persistent_wedge_is_one_outage():
+    result, reasons = _run([Packets(5), Repeat(60), Packets(5)])
+    assert (len(result.dropped), result.restored) == (1, 1), result.dropped
+    assert "no output" in result.dropped[0]
+    assert reasons == ("start",)
+
+
+def test_a_persistent_gap_storm_is_one_outage():
+    result, reasons = _run([Packets(5), GapStorm(60), Packets(5)])
+    assert (len(result.dropped), result.restored) == (1, 1), result.dropped
+    assert "gap storm" in result.dropped[0]
+    assert reasons == ("start",)
+
+
+def test_two_outages_with_good_packets_between_are_two_outages():
+    result, reasons = _run([Packets(5), Silence(45), Packets(10),
+                            Silence(45), Packets(5)])
+    assert (len(result.dropped), result.restored) == (2, 2), result.dropped
+    assert reasons == ("start",)

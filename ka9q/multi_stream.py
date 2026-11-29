@@ -100,13 +100,20 @@ class _ChannelSlot:
     # call that slot healthy.
     last_output_time: float = 0.0
     dropped: bool = False
-    # Set by every successful restore, cleared by the next packet.  While
-    # set, the outage that restore answered has not ended: a further drop
-    # re-asks ensure_channel quietly (no callbacks), so the lifecycle
-    # callbacks fire once per outage however long it lasts.
+    # Set by every successful restore; cleared only when a health check
+    # finds the slot healthy (_confirm_restore).  While set, the outage
+    # that restore answered has not ended: a further drop re-asks
+    # ensure_channel quietly (no callbacks), so the lifecycle callbacks
+    # fire once per outage however long it lasts.  Both flags are written
+    # by the monitor thread only.
     restore_unconfirmed: bool = False
     # The current drop is such a quiet one.
     quiet_drop: bool = False
+    # Resequencer emissions that carried samples (receive thread), and
+    # their count at the last restore (monitor): the slot counts as
+    # healthy only once output has come since that restore.
+    outputs: int = 0
+    outputs_at_restore: int = 0
     # Read-only mirror of quality.first_rtp_timestamp (the assembler
     # re-bases it at an interruption); None until the first packet.
     # Nothing in MultiStream decides anything from it.
@@ -603,7 +610,6 @@ class MultiStream:
         """One packet's handling, from accounting through delivery; the
         caller holds slot.lock."""
         slot.last_packet_time = time.time() if now is None else now
-        slot.restore_unconfirmed = False
         # The first packet arms the output timer too, so a slot whose
         # packets arrive but never come out still trips it.
         if slot.last_output_time == 0.0:
@@ -666,6 +672,7 @@ class MultiStream:
         else:
             pieces = output
         if pieces:
+            slot.outputs += 1
             # The packet's own host time (the `now` it was handled at), so
             # the output timer runs on the same clock as the health check.
             slot.last_output_time = slot.last_packet_time or time.time()
@@ -810,6 +817,8 @@ class MultiStream:
                         f"sustained {self._gap_storm_window:.0f}s — "
                         f"wedged/stale subscription",
                     )
+                elif slot.restore_unconfirmed:
+                    self._confirm_restore(slot, now)
             elif slot.watch_since > 0 and now - slot.watch_since > timeout:
                 self._handle_drop(
                     ssrc, slot,
@@ -834,6 +843,22 @@ class MultiStream:
             slot.gap_storm_secs = 0.0           # _handle_drop → _attempt_restore follows
             return True
         return False
+
+    def _confirm_restore(self, slot: _ChannelSlot, now: float) -> None:
+        """End the outage a restore answered, once this health check finds
+        the slot healthy: packets and output within drop_timeout_sec, output
+        since the restore, and no gap storm building."""
+        timeout = self._drop_timeout_sec
+        if (now - slot.last_packet_time <= timeout
+                and slot.last_output_time > 0
+                and now - slot.last_output_time <= timeout
+                and slot.outputs > slot.outputs_at_restore
+                and slot.gap_storm_secs == 0.0):
+            slot.restore_unconfirmed = False
+            slot.quiet_drop = False
+            logger.debug(
+                f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz healthy "
+                f"again; outage over")
 
     def _handle_drop(self, ssrc: int, slot: _ChannelSlot, reason: str) -> None:
         if slot.restore_unconfirmed:
@@ -902,6 +927,7 @@ class MultiStream:
         slot.gap_storm_secs = 0.0
         slot.dropped = False
         slot.restore_unconfirmed = True
+        slot.outputs_at_restore = slot.outputs
         if slot.quiet_drop:
             # A re-ask within one outage: no callbacks, and a restore only
             # when radiod moved the channel (the recreated path).

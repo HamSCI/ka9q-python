@@ -1,7 +1,8 @@
 """Scripted stream events for the replay harness (see ka9q.testing.replay).
 
 A Scenario lists steps on one channel's stream, in order.  Each step either
-lasts a stretch of virtual time (Packets, Silence, Repeat, RadiodRestart,
+lasts a stretch of virtual time (Packets, Silence, Repeat, GapStorm,
+RadiodRestart,
 ChannelReaped) or changes the stream at an instant (RtpJump,
 SequenceRestart, StartRtpNear).  radiod's clock keeps running unless a step
 says otherwise: during a silence or an outage, sequence numbers and RTP
@@ -38,6 +39,15 @@ class Repeat:
     """For `seconds`, radiod re-sends its last packet every packet
     interval: packets keep arriving, but nothing new comes out (a wedged
     stream).  Afterwards the stream continues where it stopped."""
+    seconds: float
+
+
+@dataclass(frozen=True)
+class GapStorm:
+    """For `seconds`, every packet arrives in sequence, but each one's RTP
+    starts a packet past where the last one ended: a one-packet gap before
+    every packet (about 50 gaps/s at 12 kS/s and 240 samples per packet),
+    the shredded stream of a wedged or stale subscription."""
     seconds: float
 
 

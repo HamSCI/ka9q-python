@@ -13,12 +13,12 @@ when their policy says and that every label they write stays true.
         result = replay(scenario, on_samples=my_client.on_samples)
 """
 from .replay import ReplayResult, expected_sample, replay
-from .scenarios import (SCENARIOS, ChannelReaped, Packets, RadiodRestart,
-                        Repeat, RtpJump, Scenario, SequenceRestart, Silence,
-                        StartRtpNear)
+from .scenarios import (SCENARIOS, ChannelReaped, GapStorm, Packets,
+                        RadiodRestart, Repeat, RtpJump, Scenario,
+                        SequenceRestart, Silence, StartRtpNear)
 
 __all__ = [
     "SCENARIOS", "Scenario", "ReplayResult", "replay", "expected_sample",
-    "Packets", "Silence", "Repeat", "RadiodRestart", "RtpJump", "SequenceRestart",
-    "StartRtpNear", "ChannelReaped",
+    "Packets", "Silence", "Repeat", "GapStorm", "RadiodRestart", "RtpJump",
+    "SequenceRestart", "StartRtpNear", "ChannelReaped",
 ]
