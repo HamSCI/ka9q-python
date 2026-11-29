@@ -25,16 +25,16 @@ from ..multi_stream import MultiStream
 from ..stream_quality import StreamQuality
 from ..types import Encoding
 from .scenarios import (DEFAULT_START_RTP, DEFAULT_START_SEQUENCE,
-                        ChannelReaped, Packets, RadiodRestart, RtpJump,
+                        ChannelReaped, Packets, RadiodRestart, Repeat, RtpJump,
                         Scenario, SequenceRestart, Silence, StartRtpNear)
 
 _M32 = 0xFFFFFFFF
 
-#: Virtual host time of the scenario's start.  It lies in the past on
-#: purpose: MultiStream stamps last_output_time from time.time() when a
-#: delivery leaves, and a virtual "now" behind the real clock keeps that
-#: real-time stamp from tripping the output timer in virtual time.
-VIRTUAL_T0 = 1_000_000_000.0
+#: Virtual host time of the scenario's start.  Any value works: MultiStream
+#: takes every health-check time from the `now` it is handed.  This one
+#: lies ahead of the real clock, so a host-time stamp leaking into the
+#: health checks would show as a false drop.
+VIRTUAL_T0 = 2_000_000_000.0
 
 _SSRC = 0x5EED0001
 _FREQUENCY_HZ = 14_074_000.0
@@ -77,6 +77,7 @@ class _FakeRadiod:
         self.live = True
         self.muted = False
         self.clock_runs = True
+        self.repeating = False
         self.recreate_rtp = 0
 
     def channel_info(self) -> ChannelInfo:
@@ -112,6 +113,8 @@ class _FakeRadiod:
         return header + wire.tobytes()
 
     def advance(self, samples_per_packet: int) -> None:
+        if self.repeating:
+            return
         if self.clock_runs:
             self.seq = (self.seq + 1) & 0xFFFF
             self.rtp = (self.rtp + samples_per_packet) & _M32
@@ -181,6 +184,14 @@ def replay(scenario: Scenario, *, on_samples: Optional[Callable] = None,
             radiod.muted, radiod.clock_runs = True, step.clock_runs
             run(step.seconds)
             radiod.muted, radiod.clock_runs = False, True
+        elif isinstance(step, Repeat):
+            # Step back to the last packet sent, and send it again.
+            radiod.seq = (radiod.seq - 1) & 0xFFFF
+            radiod.rtp = (radiod.rtp - samples_per_packet) & _M32
+            radiod.repeating = True
+            run(step.seconds)
+            radiod.repeating = False
+            radiod.advance(samples_per_packet)
         elif isinstance(step, RadiodRestart):
             radiod.reachable = radiod.live = False
             run(step.down_seconds)

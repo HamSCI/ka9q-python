@@ -14,11 +14,11 @@ when their policy says and that every label they write stays true.
 """
 from .replay import ReplayResult, expected_sample, replay
 from .scenarios import (SCENARIOS, ChannelReaped, Packets, RadiodRestart,
-                        RtpJump, Scenario, SequenceRestart, Silence,
+                        Repeat, RtpJump, Scenario, SequenceRestart, Silence,
                         StartRtpNear)
 
 __all__ = [
     "SCENARIOS", "Scenario", "ReplayResult", "replay", "expected_sample",
-    "Packets", "Silence", "RadiodRestart", "RtpJump", "SequenceRestart",
+    "Packets", "Silence", "Repeat", "RadiodRestart", "RtpJump", "SequenceRestart",
     "StartRtpNear", "ChannelReaped",
 ]

@@ -1,7 +1,7 @@
 """Scripted stream events for the replay harness (see ka9q.testing.replay).
 
 A Scenario lists steps on one channel's stream, in order.  Each step either
-lasts a stretch of virtual time (Packets, Silence, RadiodRestart,
+lasts a stretch of virtual time (Packets, Silence, Repeat, RadiodRestart,
 ChannelReaped) or changes the stream at an instant (RtpJump,
 SequenceRestart, StartRtpNear).  radiod's clock keeps running unless a step
 says otherwise: during a silence or an outage, sequence numbers and RTP
@@ -31,6 +31,14 @@ class Silence:
     without it, they resume where they stopped."""
     seconds: float
     clock_runs: bool = True
+
+
+@dataclass(frozen=True)
+class Repeat:
+    """For `seconds`, radiod re-sends its last packet every packet
+    interval: packets keep arriving, but nothing new comes out (a wedged
+    stream).  Afterwards the stream continues where it stopped."""
+    seconds: float
 
 
 @dataclass(frozen=True)

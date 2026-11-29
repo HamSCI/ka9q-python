@@ -21,7 +21,8 @@ import pytest
 
 from ka9q._delivery import MAX_DELIVERY_SECONDS
 from ka9q.resequencer import PacketResequencer
-from ka9q.testing import (SCENARIOS, Packets, RadiodRestart, ReplayResult,
+from ka9q.testing import (SCENARIOS, ChannelReaped, Packets, RadiodRestart,
+                          Repeat, ReplayResult,
                           RtpJump, Scenario, SequenceRestart, Silence,
                           expected_sample, replay)
 
@@ -186,3 +187,58 @@ def test_custom_scenario_keeps_the_contract(name):
                     on_samples=lambda s, q: captured.append(s.copy()))
     assert check_contract(result, captured, RATE, False) == reasons
     assert len(result.dropped) == drops
+
+
+# ── fix round 1 (R12) ──
+
+def _run(steps, is_iq=False):
+    captured = []
+    result = replay(Scenario("x", tuple(steps), (), 0), is_iq=is_iq,
+                    on_samples=lambda s, q: captured.append(s.copy()))
+    return result, check_contract(result, captured, RATE, is_iq)
+
+
+def test_a_wedged_slot_drops_once_after_the_drop_timeout():
+    """Output first, then packets keep arriving (radiod re-sends its last
+    packet) with nothing coming out: one drop, from the output timer."""
+    result, reasons = _run([Packets(5), Repeat(20), Packets(5)])
+    assert len(result.dropped) == 1, result.dropped
+    assert "no output" in result.dropped[0]
+    assert result.restored == 1
+    assert reasons == ("start",)
+
+
+@pytest.mark.parametrize("seconds", [32, 45])
+def test_a_long_silent_outage_with_the_clock_intact_is_one_outage(seconds):
+    result, reasons = _run([Packets(5), Silence(seconds), Packets(5)])
+    assert (len(result.dropped), result.restored) == (1, 1), result.dropped
+    assert reasons == ("start",)
+    shares = [g for _, q in result.deliveries for g in q.batch_gaps]
+    assert sum(g.duration_samples for g in shares) == seconds * RATE
+    assert max(g.duration_samples for g in shares) <= RATE
+
+
+def test_an_outage_past_the_fill_limit_opens_a_measured_epoch():
+    result, reasons = _run([Packets(5), Silence(61), Packets(5)])
+    assert (len(result.dropped), result.restored) == (1, 1), result.dropped
+    assert reasons == ("start", "gap_too_long")
+    opened = [q for _, q in result.deliveries if q.epoch_start][1]
+    assert opened.measured_gap_samples == 61 * RATE
+    assert not [g for _, q in result.deliveries for g in q.batch_gaps
+                if g.duration_samples]
+
+
+def test_a_channel_that_never_starts_drops_once_over_a_long_silence():
+    result, reasons = _run([Silence(50), Packets(5)])
+    assert (len(result.dropped), result.restored) == (1, 1), result.dropped
+    assert reasons == ("start",)
+
+
+def test_a_quiet_re_ask_still_recreates_a_changed_channel():
+    """Silent past the first restore, then radiod returns on a new SSRC:
+    the quiet re-ask posts the recreated restore without another
+    callback."""
+    result, reasons = _run([Packets(5), Silence(40),
+                            RadiodRestart(10, same_ssrc=False), Packets(5)])
+    assert (len(result.dropped), result.restored) == (1, 1), result.dropped
+    assert reasons == ("start", "channel_recreated")

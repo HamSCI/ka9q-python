@@ -100,6 +100,13 @@ class _ChannelSlot:
     # call that slot healthy.
     last_output_time: float = 0.0
     dropped: bool = False
+    # Set by every successful restore, cleared by the next packet.  While
+    # set, the outage that restore answered has not ended: a further drop
+    # re-asks ensure_channel quietly (no callbacks), so the lifecycle
+    # callbacks fire once per outage however long it lasts.
+    restore_unconfirmed: bool = False
+    # The current drop is such a quiet one.
+    quiet_drop: bool = False
     # Read-only mirror of quality.first_rtp_timestamp (the assembler
     # re-bases it at an interruption); None until the first packet.
     # Nothing in MultiStream decides anything from it.
@@ -596,6 +603,7 @@ class MultiStream:
         """One packet's handling, from accounting through delivery; the
         caller holds slot.lock."""
         slot.last_packet_time = time.time() if now is None else now
+        slot.restore_unconfirmed = False
         # The first packet arms the output timer too, so a slot whose
         # packets arrive but never come out still trips it.
         if slot.last_output_time == 0.0:
@@ -658,7 +666,9 @@ class MultiStream:
         else:
             pieces = output
         if pieces:
-            slot.last_output_time = time.time()
+            # The packet's own host time (the `now` it was handled at), so
+            # the output timer runs on the same clock as the health check.
+            slot.last_output_time = slot.last_packet_time or time.time()
         slot.delivery().add(pieces, gaps, slot.resequencer.last_chunk_rtp_start,
                             slot.quality, slot.emit)
         slot.first_rtp_timestamp = slot.quality.first_rtp_timestamp
@@ -826,9 +836,20 @@ class MultiStream:
         return False
 
     def _handle_drop(self, ssrc: int, slot: _ChannelSlot, reason: str) -> None:
+        if slot.restore_unconfirmed:
+            # No packet since the last restore: the same outage goes on.
+            # Re-ask radiod, but tell nobody again.
+            logger.info(
+                f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz still "
+                f"silent since its restore ({reason}); re-asking quietly"
+            )
+            slot.quiet_drop = True
+            slot.dropped = True
+            return
         logger.warning(
             f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz dropped — {reason}"
         )
+        slot.quiet_drop = False
         slot.dropped = True
         if slot.on_stream_dropped:
             try:
@@ -880,6 +901,23 @@ class MultiStream:
         slot.last_output_time = 0.0
         slot.gap_storm_secs = 0.0
         slot.dropped = False
+        slot.restore_unconfirmed = True
+        if slot.quiet_drop:
+            # A re-ask within one outage: no callbacks, and a restore only
+            # when radiod moved the channel (the recreated path).
+            slot.quiet_drop = False
+            changed = (channel_info.ssrc != ssrc
+                       or granted != slot.encoding)
+            if changed:
+                slot.pending_restore = _PendingRestore(ssrc, channel_info,
+                                                       granted)
+                self._restore_posted = True
+            logger.info(
+                f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz re-asked "
+                f"quietly (SSRC={channel_info.ssrc}, "
+                f"{'changed: restore posted' if changed else 'unchanged'})"
+            )
+            return
         # One assignment publishes the restore; then raise the flag.
         slot.pending_restore = _PendingRestore(ssrc, channel_info, granted)
         self._restore_posted = True
