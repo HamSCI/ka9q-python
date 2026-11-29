@@ -136,8 +136,12 @@ class PacketResequencer:
     # here: process_packet_pieces reports it as a ZeroRun count.
     DEFAULT_MAX_FILL_SECONDS = 60.0
 
-    # Accepted for compatibility (fill_byte_budget); no longer limits a
-    # fill, since a fill no longer holds memory.
+    # Byte cap on one fill on the LEGACY path only (process_packet and
+    # flush, which materialise every fill): a gap whose zeros would exceed
+    # fill_byte_budget bytes of the packet's dtype interrupts there
+    # (gap_too_long) instead, so a forged RTP jump cannot force a large
+    # allocation.  process_packet_pieces/flush_pieces report a fill as a
+    # ZeroRun count and keep the 60 s limit with no byte cap.
     DEFAULT_FILL_BYTE_BUDGET = 64 * 1024 * 1024
 
     # A forward gap longer than this many seconds gets checked against host
@@ -191,8 +195,11 @@ class PacketResequencer:
             max_fill_seconds: Longest gap zero-filled at its true length
                 (default DEFAULT_MAX_FILL_SECONDS).  Longer gaps break
                 continuity with a STREAM_INTERRUPTION event instead.
-            fill_byte_budget: Accepted for compatibility; no longer limits
-                a fill.
+            fill_byte_budget: Most bytes one materialised fill may hold
+                on the legacy path, process_packet/flush (default
+                DEFAULT_FILL_BYTE_BUDGET); a longer gap interrupts there
+                with reason gap_too_long.  Does not limit
+                process_packet_pieces/flush_pieces.
         """
         self.buffer_size = buffer_size
         self.samples_per_packet = samples_per_packet
@@ -259,9 +266,11 @@ class PacketResequencer:
               event's position_samples is its offset in the emitted
               stream (cumulative from stream start).
 
-        Materialises every fill; process_packet_pieces does not.
+        Materialises every fill, so a fill here is also capped at
+        fill_byte_budget bytes (see DEFAULT_FILL_BYTE_BUDGET);
+        process_packet_pieces does neither.
         """
-        pieces, gaps = self.process_packet_pieces(packet)
+        pieces, gaps = self._process(packet, capped=True)
         return materialize(pieces), gaps
 
     def process_packet_pieces(
@@ -270,7 +279,15 @@ class PacketResequencer:
     ) -> Tuple[List[Piece], List[GapEvent]]:
         """Like process_packet, but the emission comes as a list of pieces:
         sample arrays and ZeroRun counts, in stream order (empty when
-        nothing leaves).  materialize(pieces) gives process_packet's array."""
+        nothing leaves).  materialize(pieces) gives process_packet's array
+        whenever no fill exceeds fill_byte_budget (which limits only
+        process_packet)."""
+        return self._process(packet, capped=False)
+
+    def _process(
+        self, packet: RTPPacket, capped: bool
+    ) -> Tuple[List[Piece], List[GapEvent]]:
+        """process_packet_pieces; `capped` applies fill_byte_budget."""
         self.stats.packets_received += 1
         
         # Initialize on first packet
@@ -300,17 +317,17 @@ class PacketResequencer:
                 logger.debug(f"Late packet seq={packet.sequence} dropped "
                              f"(expecting {self.next_expected_seq})")
                 return [], []
-            return self._resync_candidate(packet)
+            return self._resync_candidate(packet, capped)
         self._resync_run = []
         
         # Add to buffer
         self._add_to_buffer(packet)
         
         # Try to output packets in sequence order
-        return self._try_output()
+        return self._try_output(capped=capped)
 
     def _resync_candidate(
-        self, packet: RTPPacket
+        self, packet: RTPPacket, capped: bool
     ) -> Tuple[List[Piece], List[GapEvent]]:
         """A packet far behind next_expected_seq.  Collect a run of them in
         sequence with each other; at RESYNC_PACKETS, re-sync to the run."""
@@ -342,10 +359,10 @@ class PacketResequencer:
         self._resync_pending = run
         if not self.buffer:
             self._apply_resync()
-            return self._try_output()
+            return self._try_output(capped=capped)
         # Emit the old stream's pending packets first, as their own chunk.
         # The re-sync applies on the next call (or flush).
-        out, gaps = self._try_output(force=True)
+        out, gaps = self._try_output(force=True, capped=capped)
         if self.buffer:
             logger.warning(
                 f"re-sync: {len(self.buffer)} old packet(s) wait past an "
@@ -353,7 +370,7 @@ class PacketResequencer:
                 f"or flush() emits them first at stop")
         if not out:
             self._apply_resync()
-            return self._try_output()
+            return self._try_output(capped=capped)
         return out, gaps
 
     def _run_is_stragglers(self, run: List[RTPPacket]) -> bool:
@@ -478,7 +495,7 @@ class PacketResequencer:
         return ts_diff - 0x100000000 if ts_diff >= 0x80000000 else ts_diff
 
     def _try_output(
-        self, force: bool = False
+        self, force: bool = False, capped: bool = False
     ) -> Tuple[List[Piece], List[GapEvent]]:
         """Output the next packet(s) in sequence, with any gap fills (as
         ZeroRun counts).
@@ -488,7 +505,8 @@ class PacketResequencer:
         next sample appended, so every gap event carries its true offset.
 
         force=True (flush) recovers past every hole instead of waiting for
-        the buffer to fill.
+        the buffer to fill.  capped=True (the legacy, materialising path)
+        also limits a fill to fill_byte_budget bytes.
         """
         output_samples = []
         gap_events = []
@@ -539,7 +557,7 @@ class PacketResequencer:
                                                      p.sequence))
                 recovered = True
 
-            limit = self._fill_limit(next_pkt.samples.dtype)
+            limit = self._fill_limit(next_pkt.samples.dtype, capped)
             if recovered:
                 gap = self._handle_lost_packet(next_pkt, pos, limit)
             elif next_pkt.timestamp != self.next_expected_ts:
@@ -618,9 +636,13 @@ class PacketResequencer:
         
         return [], []
 
-    def _fill_limit(self, dtype) -> int:
-        """Longest gap zero-filled: max_fill_samples, whatever `dtype`."""
-        return self.max_fill_samples
+    def _fill_limit(self, dtype, capped: bool = False) -> int:
+        """Longest gap zero-filled: max_fill_samples, and with `capped`
+        (the legacy path) no more than fill_byte_budget bytes of `dtype`."""
+        if not capped:
+            return self.max_fill_samples
+        itemsize = max(1, np.dtype(dtype).itemsize)
+        return min(self.max_fill_samples, self.fill_byte_budget // itemsize)
 
     def _implausible(self, ts_gap: int, after: RTPPacket) -> bool:
         """True when host arrival times contradict a forward RTP gap
@@ -653,7 +675,8 @@ class PacketResequencer:
         elif ts_gap > limit:
             reason, measured = EPOCH_GAP_TOO_LONG, ts_gap
         elif self._implausible(ts_gap, after):
-            reason, measured = EPOCH_IMPLAUSIBLE_GAP, ts_gap
+            # The RTP length is not trusted: no measured length.
+            reason = EPOCH_IMPLAUSIBLE_GAP
         if reason is not None:
             return GapEvent(
                 source=GapSource.STREAM_INTERRUPTION,
@@ -713,9 +736,10 @@ class PacketResequencer:
     def flush(self) -> Tuple[np.ndarray, List[GapEvent]]:
         """
         Flush remaining packets in buffer (for shutdown).  Returns an empty
-        complex64 array when nothing is left.  See flush_pieces.
+        complex64 array when nothing is left.  See flush_pieces; like
+        process_packet, caps a fill at fill_byte_budget bytes.
         """
-        pieces, gap_events = self.flush_pieces()
+        pieces, gap_events = self._flush(capped=True)
         if pieces:
             return materialize(pieces), gap_events
         return np.array([], dtype=np.complex64), gap_events
@@ -734,14 +758,18 @@ class PacketResequencer:
         `pending` stays true, and each call returns the next chunk, which
         opens with the interruption event.
         """
+        return self._flush(capped=False)
+
+    def _flush(self, capped: bool) -> Tuple[List[Piece], List[GapEvent]]:
+        """flush_pieces; `capped` applies fill_byte_budget."""
         pieces, gap_events = [], []
         if self._resync_pending is not None and not self.buffer:
             self._apply_resync()
         if self.initialized:
-            pieces, gap_events = self._try_output(force=True)
+            pieces, gap_events = self._try_output(force=True, capped=capped)
         if not pieces and self._resync_pending is not None:
             self._apply_resync()
-            pieces, gap_events = self._try_output(force=True)
+            pieces, gap_events = self._try_output(force=True, capped=capped)
         if not pieces:
             # Nothing left to emit: drop whatever remains.
             self.buffer.clear()

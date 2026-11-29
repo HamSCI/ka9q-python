@@ -139,6 +139,7 @@ def test_implausible_gap_interrupts():
     assert not any(isinstance(p, ZeroRun) for p in pieces)
     assert [g.source for g in gaps] == [GapSource.STREAM_INTERRUPTION]
     assert gaps[0].reason == EPOCH_IMPLAUSIBLE_GAP
+    assert gaps[0].measured_samples is None
     assert gaps[0].duration_samples == 0
     assert r.stats.samples_filled == 0
     assert r.cumulative_samples == 80 * spp
@@ -235,3 +236,60 @@ def test_materialize():
                        np.ones(1, np.complex64)])
     np.testing.assert_array_equal(out, [1, 1, 0, 0, 0, 1])
     assert out.dtype == np.complex64
+
+
+def _feed_legacy(r, packets):
+    arrays, gaps = [], []
+    for p in packets:
+        s, g = r.process_packet(p)
+        if s is not None:
+            arrays.append(s)
+        gaps.extend(g)
+    while r.pending:
+        s, g = r.flush()
+        if len(s):
+            arrays.append(s)
+        gaps.extend(g)
+        if not len(s) and not g:
+            break
+    return arrays, gaps
+
+
+def test_legacy_path_caps_a_fill_at_the_byte_budget():
+    """process_packet materialises fills, so it keeps fill_byte_budget: a
+    60 s gap at 277.2 kS/s complex64 (133 MB of zeros) interrupts there,
+    allocating nothing; the pieces API on the same feed fills it."""
+    rate, spp = 277_200, 1386
+    packets, G = _gapped(spp, rate, 60.0)
+    assert G * 8 > PacketResequencer.DEFAULT_FILL_BYTE_BUDGET
+    r = PacketResequencer(samples_per_packet=spp, sample_rate=rate)
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        arrays, gaps = _feed_legacy(r, packets)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 20 * 2**20, peak
+    assert [g.source for g in gaps] == [GapSource.STREAM_INTERRUPTION]
+    assert gaps[0].reason == EPOCH_GAP_TOO_LONG
+    assert gaps[0].measured_samples == G
+    assert gaps[0].duration_samples == 0
+    assert sum(len(a) for a in arrays) == 80 * spp
+    assert r.stats.samples_filled == 0
+
+    p = PacketResequencer(samples_per_packet=spp, sample_rate=rate)
+    pieces, pgaps = _feed(p, packets)
+    assert [z.n for z in pieces if isinstance(z, ZeroRun)] == [G]
+    assert [g.source for g in pgaps] == [GapSource.NETWORK_LOSS]
+
+
+def test_legacy_path_fills_a_gap_under_the_byte_budget():
+    rate, spp = 277_200, 1386
+    packets, G = _gapped(spp, rate, 10.0)
+    assert G * 8 < PacketResequencer.DEFAULT_FILL_BYTE_BUDGET
+    r = PacketResequencer(samples_per_packet=spp, sample_rate=rate)
+    arrays, gaps = _feed_legacy(r, packets)
+    assert [g.source for g in gaps] == [GapSource.NETWORK_LOSS]
+    assert gaps[0].duration_samples == G
+    assert sum(len(a) for a in arrays) == 80 * spp + G

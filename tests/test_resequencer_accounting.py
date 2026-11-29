@@ -546,22 +546,31 @@ def test_i4_radiodstream_rebases_on_a_backward_jump():
     assert [g.source for g in events] == [GapSource.STREAM_INTERRUPTION]
 
 
-# I3 (3.31): the fill limit runs 60 s at every rate; the byte budget no
-# longer limits a fill (a fill is a count until materialised).
+# I3: the fill limit runs 60 s at every rate.  The legacy path
+# (process_packet/flush, which materialise every fill) also caps a fill at
+# fill_byte_budget bytes; the pieces API has no byte cap.
 
-def test_i3_fill_limit_is_sixty_seconds_at_every_rate():
+def test_i3_fill_limit_is_a_byte_budget():
     r = PacketResequencer(sample_rate=192_000)
+    budget = PacketResequencer.DEFAULT_FILL_BYTE_BUDGET
+    assert budget == 64 * 1024 * 1024
+    assert r._fill_limit(np.dtype(np.complex64), capped=True) == budget // 8
+    assert r._fill_limit(np.dtype(np.float32), capped=True) == 60 * 192_000
     assert r._fill_limit(np.dtype(np.complex64)) == 60 * 192_000
-    assert r._fill_limit(np.dtype(np.float32)) == 60 * 192_000
     slow = PacketResequencer(sample_rate=16_000)
-    assert slow._fill_limit(np.dtype(np.complex64)) == 60 * 16_000
+    assert slow._fill_limit(np.dtype(np.complex64), capped=True) \
+        == 60 * 16_000
 
 
-def test_i3_byte_budget_no_longer_limits_a_fill():
+def test_i3_jump_past_the_byte_budget_is_an_interruption():
     G = 200_000                                # 12.5 s at 16 kHz
     pk = [mk(0, T0), mk(1, T0 + N), mk(2, T0 + 2 * N + G), mk(3, T0 + 3 * N + G)]
     # float64 samples: 1 MiB holds 131072 of them, fewer than G.
     run = Run(pk, rate=RATE, fill_byte_budget=1 << 20)
+    assert [g.source for g in run.gaps] == [GapSource.STREAM_INTERRUPTION]
+    check(run, contiguous=False)
+    # A budget that holds G fills it in full.
+    run = Run(pk, rate=RATE, fill_byte_budget=G * 8)
     assert [g.duration_samples for g in run.gaps] == [G]
     check(run)
     # A jump past 60 s interrupts, whatever the budget.
