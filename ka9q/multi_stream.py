@@ -45,7 +45,7 @@ import struct
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Set
 
@@ -57,7 +57,7 @@ from .discovery import ChannelInfo
 from .resequencer import PacketResequencer, RTPPacket
 from .rtp_recorder import RTPHeader, parse_rtp_header, rtp_to_utc
 from .stream import ENCODING_SAMPLE_BYTES, SampleCallback, parse_rtp_samples
-from .stream_quality import StreamQuality
+from .stream_quality import EPOCH_CHANNEL_RECREATED, StreamQuality
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +117,15 @@ class _ChannelSlot:
     enc_confirms: int = 0
     enc_mismatches: int = 0
     enc_verified: bool = False
+    # Host time from which the monitor waits for the first packet: set by
+    # start(), or by add_channel() after start.  0 = not watched yet.
+    watch_since: float = 0.0
+    # Held by the receive path for each packet's whole handling (resequencer
+    # through assembler) and by _attempt_restore for its flush and swap, so
+    # a restore never lands between a packet's resequencing and its
+    # delivery.  Re-entrant: an on_samples callback runs under it.
+    lock: threading.RLock = field(default_factory=threading.RLock,
+                                  repr=False, compare=False)
 
     def delivery(self) -> DeliveryAssembler:
         """The slot's DeliveryAssembler, built on first use."""
@@ -301,6 +310,8 @@ class MultiStream:
             high_edge=high_edge,
             kaiser_beta=kaiser_beta,
         )
+        if getattr(self, "_running", False):
+            slot.watch_since = time.time()
         self._slots[ssrc] = slot
 
         logger.info(
@@ -363,6 +374,10 @@ class MultiStream:
 
         self._running = True
         self._socket = self._create_socket()
+        now = time.time()
+        for slot in list(self._slots.values()):
+            if slot.watch_since == 0.0:
+                slot.watch_since = now
 
         self._receive_thread = threading.Thread(
             target=self._receive_loop, daemon=True, name="MultiStream-Recv",
@@ -549,16 +564,22 @@ class MultiStream:
         if header is None:
             return
 
+        with slot.lock:
+            self._handle_slot_packet(slot, data, header, now, arrival)
+
+    def _handle_slot_packet(self, slot: _ChannelSlot, data: bytes,
+                            header: RTPHeader, now: Optional[float],
+                            arrival: Optional[float]) -> None:
+        """One packet's handling, from accounting through delivery; the
+        caller holds slot.lock."""
         slot.last_packet_time = time.time() if now is None else now
         # The first packet arms the output timer too, so a slot whose
         # packets arrive but never come out still trips it.
         if slot.last_output_time == 0.0:
             slot.last_output_time = slot.last_packet_time
-        # One read of slot.quality per packet: _attempt_restore (monitor
-        # thread) swaps it whole.  The first-packet test reads the quality
-        # itself, not the slot.first_rtp_timestamp mirror, which a store
-        # racing with a restore could leave holding the old anchor (and
-        # whose 0 default cannot mark "unset" on the quality either).
+        # The first-packet test reads the quality itself, not the
+        # slot.first_rtp_timestamp mirror (whose 0 default could not mark
+        # "unset" on the quality either).
         quality = slot.quality
         if quality.rtp_packets_received == 0:
             quality.first_rtp_timestamp = header.timestamp
@@ -711,42 +732,57 @@ class MultiStream:
 
     # ── health monitor ──
 
+    def _check_interval(self) -> float:
+        return min(1.0, self._drop_timeout_sec / 4)
+
     def _health_monitor_loop(self) -> None:
         time.sleep(10.0)
-        check_interval = min(1.0, self._drop_timeout_sec / 4)
+        check_interval = self._check_interval()
 
         while self._running:
             time.sleep(check_interval)
             if not self._running:
                 break
+            self._health_check(time.time())
 
-            now = time.time()
-            for ssrc, slot in list(self._slots.items()):
-                if slot.dropped:
-                    self._attempt_restore(ssrc, slot)
-                elif slot.last_packet_time > 0:
-                    silence = now - slot.last_packet_time
-                    if silence > self._drop_timeout_sec:
-                        self._handle_drop(
-                            ssrc, slot,
-                            f"No packets for {silence:.1f}s "
-                            f"(timeout: {self._drop_timeout_sec}s)",
-                        )
-                    elif (slot.last_output_time > 0 and
-                          now - slot.last_output_time > self._drop_timeout_sec):
-                        self._handle_drop(
-                            ssrc, slot,
-                            f"packets arriving but no output for "
-                            f"{now - slot.last_output_time:.1f}s "
-                            f"(timeout: {self._drop_timeout_sec}s)",
-                        )
-                    elif self._gap_storm(slot, check_interval):
-                        self._handle_drop(
-                            ssrc, slot,
-                            f"gap storm: ≥{self._gap_storm_rate:.0f} gaps/s "
-                            f"sustained {self._gap_storm_window:.0f}s — "
-                            f"wedged/stale subscription",
-                        )
+    def _health_check(self, now: float) -> None:
+        """One pass of the health monitor at host time `now`: drop a
+        silent, wedged or never-started slot once, and try to restore each
+        dropped one."""
+        check_interval = self._check_interval()
+        timeout = self._drop_timeout_sec
+        for ssrc, slot in list(self._slots.items()):
+            if slot.dropped:
+                self._attempt_restore(ssrc, slot, now)
+            elif slot.last_packet_time > 0:
+                silence = now - slot.last_packet_time
+                if silence > timeout:
+                    self._handle_drop(
+                        ssrc, slot,
+                        f"No packets for {silence:.1f}s "
+                        f"(timeout: {timeout}s)",
+                    )
+                elif (slot.last_output_time > 0 and
+                      now - slot.last_output_time > timeout):
+                    self._handle_drop(
+                        ssrc, slot,
+                        f"packets arriving but no output for "
+                        f"{now - slot.last_output_time:.1f}s "
+                        f"(timeout: {timeout}s)",
+                    )
+                elif self._gap_storm(slot, check_interval):
+                    self._handle_drop(
+                        ssrc, slot,
+                        f"gap storm: ≥{self._gap_storm_rate:.0f} gaps/s "
+                        f"sustained {self._gap_storm_window:.0f}s — "
+                        f"wedged/stale subscription",
+                    )
+            elif slot.watch_since > 0 and now - slot.watch_since > timeout:
+                self._handle_drop(
+                    ssrc, slot,
+                    f"No first packet for {now - slot.watch_since:.1f}s "
+                    f"(timeout: {timeout}s)",
+                )
 
     def _gap_storm(self, slot: _ChannelSlot, interval: float) -> bool:
         """True once the resequencer gap rate has stayed pathological for the
@@ -777,7 +813,25 @@ class MultiStream:
             except Exception:
                 logger.exception("Error in on_stream_dropped callback")
 
-    def _attempt_restore(self, ssrc: int, slot: _ChannelSlot) -> None:
+    def _attempt_restore(self, ssrc: int, slot: _ChannelSlot,
+                         now: Optional[float] = None) -> None:
+        """Re-provision a dropped slot's channel.
+
+        ensure_channel runs outside slot.lock (it waits on radiod).  Then,
+        under the lock, the slot's pending deliveries go out (the
+        resequencer keeps its buffered packets, ruling R2) and the slot
+        picks its line:
+        - same SSRC and same granted encoding: radiod's channel, and its
+          RTP clock, survived; the resequencer, quality and assembler stay,
+          so returning packets fill or interrupt by the resequencer's rules
+          and an outage stays one epoch;
+        - otherwise a fresh resequencer, and the next delivery opens epoch
+          `channel_recreated`; quality and assembler stay, so epoch
+          numbers and totals continue.
+        on_stream_restored fires after the lock is released.
+        """
+        if now is None:
+            now = time.time()
         try:
             channel_info = self._control.ensure_channel(
                 frequency_hz=slot.frequency_hz,
@@ -791,54 +845,59 @@ class MultiStream:
                 kaiser_beta=slot.kaiser_beta,
                 lifetime=slot.lifetime,
             )
-            new_ssrc = channel_info.ssrc
-            if new_ssrc != ssrc:
-                del self._slots[ssrc]
-                self._slots[new_ssrc] = slot
-
-            slot.channel_info = channel_info
-            # Re-resolve the granted wire encoding (radiod may re-grant a
-            # different encoding than requested — same authority rule as
-            # add_channel(); parsing with a stale dtype NaN-poisons samples).
-            slot.encoding = (
-                getattr(channel_info, 'encoding', 0) or slot.requested_encoding
-            )
-            slot.dropped = False
-            # Restart the silence clock: left at the last packet before the
-            # outage, it made the next health check drop the channel again,
-            # once a second until packets returned.  The restored channel
-            # gets a full drop_timeout_sec to deliver.
-            slot.last_packet_time = time.time()
-            slot.first_rtp_timestamp = None
-            slot.resequencer = PacketResequencer(
-                buffer_size=self._resequence_buffer_size,
-                samples_per_packet=self._samples_per_packet,
-                sample_rate=slot.sample_rate,
-            )
-            # Today a restore starts the slot afresh: new quality, and a
-            # new assembler (pending samples dropped, epoch 1 again).
-            slot.quality = StreamQuality()
-            assembler = DeliveryAssembler(slot.sample_rate,
-                                          slot.deliver_interval)
-            # The fresh resequencer counts positions from 0 (ruling R5).
-            assembler.resequencer_replaced()
-            slot.assembler = assembler
-            slot.last_gaps = 0
-            slot.gap_storm_secs = 0.0
-            slot.last_output_time = 0.0
-
-            logger.info(
-                f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz restored "
-                f"(SSRC={new_ssrc})"
-            )
-            if slot.on_stream_restored:
-                try:
-                    slot.on_stream_restored(channel_info)
-                except Exception:
-                    logger.exception("Error in on_stream_restored callback")
-
         except Exception as e:
             logger.warning(
                 f"MultiStream: restore failed for "
                 f"{slot.frequency_hz/1e6:.3f} MHz: {e}"
             )
+            return
+
+        new_ssrc = channel_info.ssrc
+        # The granted wire encoding is the authority for parsing (same rule
+        # as add_channel(); parsing with a stale dtype NaN-poisons samples).
+        granted = (getattr(channel_info, 'encoding', 0)
+                   or slot.requested_encoding)
+        with slot.lock:
+            same_line = new_ssrc == ssrc and granted == slot.encoding
+            assembler = slot.delivery()
+            assembler.flush(slot.quality, slot.emit)
+            if not same_line:
+                slot.resequencer = PacketResequencer(
+                    buffer_size=self._resequence_buffer_size,
+                    samples_per_packet=self._samples_per_packet,
+                    sample_rate=slot.sample_rate,
+                )
+                # The fresh resequencer counts positions from 0 (R5).
+                assembler.resequencer_replaced()
+                assembler.new_epoch(EPOCH_CHANNEL_RECREATED)
+                # A new wire format: verify it afresh.
+                slot.enc_prev = None
+                slot.enc_confirms = 0
+                slot.enc_mismatches = 0
+                slot.enc_verified = False
+            if new_ssrc != ssrc:
+                self._slots.pop(ssrc, None)
+                self._slots[new_ssrc] = slot
+            slot.channel_info = channel_info
+            slot.encoding = granted
+            slot.dropped = False
+            # Restart the silence clock: left at the last packet before the
+            # outage, it made the next health check drop the channel again,
+            # once a second until packets returned.  The restored channel
+            # gets a full drop_timeout_sec to deliver.
+            slot.last_packet_time = now
+            slot.last_gaps = slot.resequencer.stats.gaps_detected
+            slot.gap_storm_secs = 0.0
+            slot.last_output_time = 0.0
+
+        logger.info(
+            f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz restored "
+            f"(SSRC={new_ssrc}, "
+            f"{'same line' if same_line else EPOCH_CHANNEL_RECREATED})"
+        )
+        callback = slot.on_stream_restored
+        if callback:
+            try:
+                callback(channel_info)
+            except Exception:
+                logger.exception("Error in on_stream_restored callback")

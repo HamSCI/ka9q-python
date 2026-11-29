@@ -83,6 +83,9 @@ class DeliveryAssembler:
         # positions of the current resequencer (see resequencer_replaced).
         self._samples_in = 0
         self._pos_offset = 0
+        # Set by new_epoch(): the next add() with samples re-bases
+        # quality.first_rtp_timestamp from its chunk label.
+        self._rebase_anchor = False
 
     # ── public ──
 
@@ -104,9 +107,14 @@ class DeliveryAssembler:
             self._deliver_all(quality, emit)
             first = breaks[0]
             self.new_epoch(first.reason, first.measured_samples)
+        if n_new and self._rebase_anchor:
+            # The first samples since new_epoch(): a new RTP line may start
+            # here (an interruption, or a channel the stream recreated).
+            self._rebase_anchor = False
             if chunk_rtp_start is not None:
                 quality.first_rtp_timestamp = (
                     chunk_rtp_start - quality.total_samples_delivered
+                    - self._buffered
                 ) & _RTP_MASK
 
         # Gap events are kept even from a call that carried no samples.
@@ -155,12 +163,15 @@ class DeliveryAssembler:
         """Make the next delivery open a new epoch.  Deliver (flush) what
         is buffered first: the buffered samples belong to the old epoch.
         Before the first delivery ever, the stream has not started yet, so
-        epoch 1 still opens with reason `start`."""
+        epoch 1 still opens with reason `start`.  Either way the next add()
+        that carries samples re-bases quality.first_rtp_timestamp from its
+        chunk label, since the new epoch may run on a new RTP line."""
         if self._buffered:
             logger.warning(
                 "DeliveryAssembler: new epoch (%s) with %d samples still "
                 "buffered; they will open the new epoch", reason,
                 self._buffered)
+        self._rebase_anchor = True
         if self._delivered_any:
             self._next_epoch = (reason, measured_gap_samples)
 

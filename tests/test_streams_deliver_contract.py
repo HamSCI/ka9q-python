@@ -6,6 +6,7 @@ arrival times passed explicitly, the way the Task 6 harness drives them.
 Every sample's value is its true (unwrapped) RTP index + 1, so a zero marks
 a fill and any delivered sample can be checked against its label.
 """
+import dataclasses
 import logging
 import socket
 import time
@@ -213,21 +214,24 @@ def test_multistream_handle_datagram_stamps_last_packet_time():
 
 
 def test_multistream_restore_rebases_gap_positions():
-    """R5: _attempt_restore builds a fresh resequencer and tells the
-    assembler, so later gap shares sit at true stream offsets."""
+    """R5: a restore onto a new SSRC builds a fresh resequencer and tells
+    the assembler, so later gap shares sit at true stream offsets.  (A
+    restore onto the same SSRC and encoding keeps the resequencer, Task 5.)"""
     class Control:
         def ensure_channel(self, **kw):
-            return _channel()
+            return dataclasses.replace(_channel(), ssrc=8)
 
     d = MultiDriver(deliver_interval=1)
     d.m._control = Control()
     feed(d, [T0 + k * N for k in range(6)])
     d.m._attempt_restore(7, d.slot)
+    assert d.m._slots == {8: d.slot}
     assert d.slot.resequencer.cumulative_samples == 0
     d.got.clear()
     T1 = T0 + 50_000
     for seq, ts in enumerate([T1, T1 + N, T1 + 3 * N, T1 + 4 * N]):
-        d.send(seq, ts, arrival=200.0 + (ts - T1) / RATE)
+        d.m._handle_datagram(_rtp(seq, ts, _vals(seq, ts), ssrc=8), now=1.0,
+                             arrival=200.0 + (ts - T1) / RATE)
     d.stop()
     check_labels(d.got)
     for s, q in d.got:
