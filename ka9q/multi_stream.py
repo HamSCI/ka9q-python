@@ -91,8 +91,9 @@ class _ChannelSlot:
     # call that slot healthy.
     last_output_time: float = 0.0
     dropped: bool = False
-    # Mirrors quality.first_rtp_timestamp (the assembler re-bases it at an
-    # interruption); None until the first packet.
+    # Read-only mirror of quality.first_rtp_timestamp (the assembler
+    # re-bases it at an interruption); None until the first packet.
+    # Nothing in MultiStream decides anything from it.
     first_rtp_timestamp: Optional[int] = None
     lifetime: Optional[int] = None
     # Creation-time settings that _attempt_restore must re-send in full.
@@ -553,12 +554,17 @@ class MultiStream:
         # packets arrive but never come out still trips it.
         if slot.last_output_time == 0.0:
             slot.last_output_time = slot.last_packet_time
-        slot.quality.rtp_packets_received += 1
-
-        if slot.first_rtp_timestamp is None:
+        # One read of slot.quality per packet: _attempt_restore (monitor
+        # thread) swaps it whole.  The first-packet test reads the quality
+        # itself, not the slot.first_rtp_timestamp mirror, which a store
+        # racing with a restore could leave holding the old anchor (and
+        # whose 0 default cannot mark "unset" on the quality either).
+        quality = slot.quality
+        if quality.rtp_packets_received == 0:
+            quality.first_rtp_timestamp = header.timestamp
             slot.first_rtp_timestamp = header.timestamp
-            slot.quality.first_rtp_timestamp = header.timestamp
-        slot.quality.last_rtp_timestamp = header.timestamp
+        quality.rtp_packets_received += 1
+        quality.last_rtp_timestamp = header.timestamp
 
         # Extract payload
         header_len = 12 + (4 * header.csrc_count)

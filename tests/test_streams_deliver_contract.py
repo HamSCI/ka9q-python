@@ -276,3 +276,25 @@ def test_kernel_receive_time_stamps_arrival():
     finally:
         rx.close()
         tx.close()
+
+
+def test_multistream_anchors_a_quality_replaced_behind_a_stale_mirror():
+    """Fix round 1: _attempt_restore (monitor thread) clears
+    slot.first_rtp_timestamp and then replaces slot.quality, while the
+    receive thread's _route_output may store the OLD quality's anchor back
+    into the mirror in between.  The interleaving leaves a fresh quality
+    behind a non-None mirror; the next packet must still anchor the fresh
+    quality, because the first-packet test reads the quality itself."""
+    d = MultiDriver(deliver_interval=1)
+    feed(d, [T0 + k * N for k in range(3)])
+    assert d.slot.first_rtp_timestamp == T0
+    # The race's outcome: restore swapped the quality, the stale store won.
+    d.slot.quality = StreamQuality()
+    d.slot.assembler = None
+    assert d.slot.first_rtp_timestamp == T0
+    T1 = T0 + 77_000
+    d.send(0, T1, arrival=500.0)
+    assert d.slot.quality.first_rtp_timestamp == T1
+    d.send(1, T1 + N, arrival=500.0 + N / RATE)
+    assert d.slot.first_rtp_timestamp == T1
+    check_labels(d.got[-1:])
