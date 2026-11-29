@@ -208,11 +208,22 @@ This creates (filenames track the current version in `pyproject.toml`):
 - `dist/ka9q_python-X.Y.Z-py3-none-any.whl` (wheel)
 - `dist/ka9q_python-X.Y.Z.tar.gz` (source distribution)
 
-### Upload to PyPI (maintainers only)
+### Publish to PyPI (maintainers only)
+
+Releases publish themselves.  Bump `version` in `pyproject.toml`, commit, and
+push an annotated tag `vX.Y.Z` that matches it:
+
 ```bash
-pip install twine
-twine upload dist/*
+git tag -a vX.Y.Z -m "ka9q-python X.Y.Z: ..."
+git push origin vX.Y.Z
 ```
+
+The tag starts `.github/workflows/publish.yml`.  It builds the sdist and wheel,
+runs the test suite against the built wheel, and, once a maintainer approves
+the `pypi` environment on GitHub, uploads through PyPI trusted publishing.  No
+API token is involved, so never upload with `twine`: a token upload bypasses
+the trusted publisher, and the workflow's own upload then fails on the
+existing files.
 
 ## Development Workflow
 
