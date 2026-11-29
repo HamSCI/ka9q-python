@@ -7,7 +7,8 @@ Uses KA9Q timing architecture: RTP timestamps are the primary reference.
 Key behaviors:
 - Circular buffer for resequencing jittered packets
 - Detects gaps via RTP timestamp jumps
-- Fills gaps with zeros to maintain sample count integrity
+- Fills gaps with zeros to maintain sample count integrity (as a count,
+  ZeroRun, through process_packet_pieces; materialize() makes the array)
 - Tracks quality metrics for downstream applications
 - Handles fragmented IQ packets (uses actual packet sample count for timestamp tracking)
 
@@ -28,10 +29,12 @@ import logging
 import time
 from collections import deque
 from datetime import datetime, timezone
-from typing import Optional, Tuple, List
+from typing import Optional, Tuple, List, Union
 from dataclasses import dataclass
 
-from .stream_quality import GapSource, GapEvent
+from .stream_quality import (GapSource, GapEvent, EPOCH_GAP_TOO_LONG,
+                             EPOCH_IMPLAUSIBLE_GAP, EPOCH_RTP_BACKWARD,
+                             EPOCH_SEQUENCE_RESTART)
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +47,34 @@ class RTPPacket:
     ssrc: int               # RTP SSRC identifier
     samples: np.ndarray     # IQ samples (complex64 or float32)
     wallclock: Optional[float] = None  # Unix timestamp if available
+    # Host time.monotonic() seconds at receipt.  Only judges whether a gap
+    # is plausible (see PLAUSIBILITY_MIN_S); never labels a sample.
+    arrival: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class ZeroRun:
+    """A zero fill of n samples of dtype, reported as a count so a long
+    fill costs no memory until someone materialises it."""
+    n: int
+    dtype: np.dtype
+
+
+Piece = Union[np.ndarray, ZeroRun]
+
+
+def _piece_len(piece: Piece) -> int:
+    return piece.n if isinstance(piece, ZeroRun) else len(piece)
+
+
+def materialize(pieces: List[Piece]) -> Optional[np.ndarray]:
+    """One array from a list of sample arrays and ZeroRuns (None when the
+    list is empty)."""
+    if not pieces:
+        return None
+    return np.concatenate([
+        np.zeros(p.n, dtype=p.dtype) if isinstance(p, ZeroRun) else p
+        for p in pieces])
 
 
 @dataclass
@@ -91,25 +122,32 @@ class PacketResequencer:
             app.on_samples(samples, gap_events)
     """
     
-    # Gaps up to this many samples are always zero-filled at their true
-    # length (60 s at 16 kHz).  Kept as the floor of max_fill_samples so
-    # no gap that was filled before is treated differently now.
+    # No longer limits anything (the fill limit runs in seconds, below).
+    # Kept so code that reads the attribute still imports.
     MAX_GAP_SAMPLES = 960_000
 
-    # Gaps up to this long are zero-filled at their TRUE length, so that
-    # first_rtp_timestamp + sample index stays the true RTP of every
-    # delivered sample.  A longer forward jump (an RTP clock re-based by a
-    # radiod restart, or an outage longer than this) is not filled: the
-    # stream reports a STREAM_INTERRUPTION and the next chunk starts at the
-    # post-gap packet's own RTP.  The bound exists to cap the fill's memory
-    # (120 s of complex64 at 64 kHz is about 61 MB).
-    DEFAULT_MAX_FILL_SECONDS = 120.0
+    # Gaps up to this long are zero-filled at their TRUE length, the same
+    # at every sample rate, so that first_rtp_timestamp + sample index
+    # stays the true RTP of every delivered sample.  A longer forward jump
+    # (an RTP clock re-based by a radiod restart, or an outage longer than
+    # this) is not filled: the stream reports a STREAM_INTERRUPTION
+    # (reason gap_too_long, with the measured length) and the next chunk
+    # starts at the post-gap packet's own RTP.  A fill costs no memory
+    # here: process_packet_pieces reports it as a ZeroRun count.
+    DEFAULT_MAX_FILL_SECONDS = 60.0
 
-    # Absolute memory ceiling on one zero fill, whatever the sample rate:
-    # the fill holds at most this many bytes of the packet's dtype.  At
-    # 192 kS/s complex64 that comes to about 44 s.  A jump past it breaks
-    # continuity (STREAM_INTERRUPTION) instead of filling.
+    # Accepted for compatibility (fill_byte_budget); no longer limits a
+    # fill, since a fill no longer holds memory.
     DEFAULT_FILL_BYTE_BUDGET = 64 * 1024 * 1024
+
+    # A forward gap longer than this many seconds gets checked against host
+    # arrival times (RTPPacket.arrival) before it is filled: when the RTP
+    # gap and the time that passed between the packets either side of it
+    # disagree by more than max(1 s, 25 %), the RTP clock moved rather
+    # than packets went missing, and the stream reports a
+    # STREAM_INTERRUPTION (reason implausible_gap) instead of a fill.
+    # Host time only judges the gap; it never labels a sample.
+    PLAUSIBILITY_MIN_S = 2.0
 
     # A packet up to buffer_size sequence numbers behind next_expected_seq
     # counts as late (a duplicate, or a straggler recovery already skipped)
@@ -151,20 +189,17 @@ class PacketResequencer:
             samples_per_packet: Expected samples per RTP packet
             sample_rate: Sample rate in Hz (for gap duration calculations)
             max_fill_seconds: Longest gap zero-filled at its true length
-                (default DEFAULT_MAX_FILL_SECONDS; never less than
-                MAX_GAP_SAMPLES samples).  Longer gaps break continuity
-                with a STREAM_INTERRUPTION event instead.
-            fill_byte_budget: Most bytes one zero fill may hold (default
-                DEFAULT_FILL_BYTE_BUDGET).  Caps the fill below
-                max_fill_seconds at high sample rates.
+                (default DEFAULT_MAX_FILL_SECONDS).  Longer gaps break
+                continuity with a STREAM_INTERRUPTION event instead.
+            fill_byte_budget: Accepted for compatibility; no longer limits
+                a fill.
         """
         self.buffer_size = buffer_size
         self.samples_per_packet = samples_per_packet
         self.sample_rate = sample_rate
         if max_fill_seconds is None:
             max_fill_seconds = self.DEFAULT_MAX_FILL_SECONDS
-        self.max_fill_samples = max(
-            self.MAX_GAP_SAMPLES, int(max_fill_seconds * sample_rate))
+        self.max_fill_samples = int(max_fill_seconds * sample_rate)
         self.fill_byte_budget = (self.DEFAULT_FILL_BYTE_BUDGET
                                  if fill_byte_budget is None
                                  else int(fill_byte_budget))
@@ -198,6 +233,8 @@ class PacketResequencer:
         self._filled_seqs: deque = deque(maxlen=self.FILLED_SEQ_MEMORY)
         self._last_interrupt_log = None
         self._interrupt_logs_suppressed = 0
+        # arrival of the last packet emitted (see PLAUSIBILITY_MIN_S)
+        self._last_emitted_arrival: Optional[float] = None
         
         logger.debug(
             f"PacketResequencer: buffer={buffer_size}, "
@@ -216,17 +253,30 @@ class PacketResequencer:
         
         Returns:
             (samples, gap_events):
-            - samples: Continuous sample array ready for output (may include gap fills)
+            - samples: Continuous sample array ready for output (may include
+              gap fills), or None
             - gap_events: Gaps inside `samples` (empty if none).  Each
               event's position_samples is its offset in the emitted
               stream (cumulative from stream start).
+
+        Materialises every fill; process_packet_pieces does not.
         """
+        pieces, gaps = self.process_packet_pieces(packet)
+        return materialize(pieces), gaps
+
+    def process_packet_pieces(
+        self,
+        packet: RTPPacket
+    ) -> Tuple[List[Piece], List[GapEvent]]:
+        """Like process_packet, but the emission comes as a list of pieces:
+        sample arrays and ZeroRun counts, in stream order (empty when
+        nothing leaves).  materialize(pieces) gives process_packet's array."""
         self.stats.packets_received += 1
         
         # Initialize on first packet
         if not self.initialized:
             self._initialize(packet)
-            return None, []
+            return [], []
 
         if self._resync_pending is not None:
             self._apply_resync()
@@ -235,7 +285,7 @@ class PacketResequencer:
         if packet.sequence in self.buffer_seq_nums:
             logger.debug(f"Duplicate packet seq={packet.sequence}")
             self.stats.packets_duplicate += 1
-            return None, []
+            return [], []
 
         # A packet behind next_expected_seq has been emitted already, or
         # skipped by recovery: a duplicate of an emitted packet, or one more
@@ -249,7 +299,7 @@ class PacketResequencer:
             if behind <= self.buffer_size:
                 logger.debug(f"Late packet seq={packet.sequence} dropped "
                              f"(expecting {self.next_expected_seq})")
-                return None, []
+                return [], []
             return self._resync_candidate(packet)
         self._resync_run = []
         
@@ -261,7 +311,7 @@ class PacketResequencer:
 
     def _resync_candidate(
         self, packet: RTPPacket
-    ) -> Tuple[Optional[np.ndarray], List[GapEvent]]:
+    ) -> Tuple[List[Piece], List[GapEvent]]:
         """A packet far behind next_expected_seq.  Collect a run of them in
         sequence with each other; at RESYNC_PACKETS, re-sync to the run."""
         run = self._resync_run
@@ -272,7 +322,7 @@ class PacketResequencer:
         if len(run) < self.RESYNC_PACKETS:
             logger.debug(f"Far-behind packet seq={packet.sequence} held as "
                          f"re-sync candidate {len(run)}/{self.RESYNC_PACKETS}")
-            return None, []
+            return [], []
         if self._run_is_stragglers(run):
             # Real stragglers, more than buffer_size late: recovery has
             # already filled their span.  Re-syncing would deliver that
@@ -281,7 +331,7 @@ class PacketResequencer:
                          f"seq={run[0].sequence} fit the stream's RTP line: "
                          f"stragglers, dropped")
             self._resync_run = []
-            return None, []
+            return [], []
         # The run's packets were counted as late; they are not.
         self.stats.packets_late -= len(run)
         self._resync_run = []
@@ -301,7 +351,7 @@ class PacketResequencer:
                 f"re-sync: {len(self.buffer)} old packet(s) wait past an "
                 f"interruption; the re-sync drops them on the next packet, "
                 f"or flush() emits them first at stop")
-        if out is None:
+        if not out:
             self._apply_resync()
             return self._try_output()
         return out, gaps
@@ -429,8 +479,9 @@ class PacketResequencer:
 
     def _try_output(
         self, force: bool = False
-    ) -> Tuple[Optional[np.ndarray], List[GapEvent]]:
-        """Output the next packet(s) in sequence, with any gap fills.
+    ) -> Tuple[List[Piece], List[GapEvent]]:
+        """Output the next packet(s) in sequence, with any gap fills (as
+        ZeroRun counts).
 
         The only place (with flush, which calls it) that counts emitted
         samples.  `pos` tracks the offset in the emitted stream of the
@@ -464,6 +515,7 @@ class PacketResequencer:
                 duration_samples=0,
                 timestamp_utc=datetime.now(timezone.utc).isoformat(),
                 packets_affected=0,
+                reason=EPOCH_SEQUENCE_RESTART,
             ))
         
         while True:
@@ -510,9 +562,9 @@ class PacketResequencer:
                 self.stats.interruptions += 1
                 self._log_interruption(
                     f"RTP jumped {jump} samples at "
-                    f"seq={next_pkt.sequence} (fill bound {limit} samples, "
-                    f"backward jumps never filled): not filled; "
-                    f"stream continuity breaks at sample {pos} "
+                    f"seq={next_pkt.sequence} ({gap.reason}; fill bound "
+                    f"{limit} samples, backward jumps never filled): not "
+                    f"filled; stream continuity breaks at sample {pos} "
                     f"(STREAM_INTERRUPTION){hint}"
                 )
                 gap_events.append(gap)
@@ -529,7 +581,7 @@ class PacketResequencer:
                         for i in range(first, lost))
                 gap_events.append(gap)
                 output_samples.append(
-                    np.zeros(gap.duration_samples, dtype=next_pkt.samples.dtype))
+                    ZeroRun(gap.duration_samples, next_pkt.samples.dtype))
                 self.stats.samples_filled += gap.duration_samples
                 pos += gap.duration_samples
             
@@ -547,6 +599,7 @@ class PacketResequencer:
             # samples than the nominal samples_per_packet
             actual_samples = len(next_pkt.samples)
             pos += actual_samples
+            self._last_emitted_arrival = next_pkt.arrival
             self.next_expected_seq = (next_pkt.sequence + 1) & 0xFFFF
             self.next_expected_ts = next_pkt.timestamp + actual_samples
             if self._line_anchor is None or self._seq_distance(
@@ -556,39 +609,60 @@ class PacketResequencer:
             if recovered and not force:
                 self.stats.packets_resequenced += 1
         
-        # Combine output
         if output_samples:
-            combined = np.concatenate(output_samples)
-            self.stats.samples_output += len(combined)
-            self.cumulative_samples += len(combined)
+            n = sum(_piece_len(p) for p in output_samples)
+            self.stats.samples_output += n
+            self.cumulative_samples += n
             self.last_chunk_rtp_start = chunk_start_ts & 0xFFFFFFFF
-            return combined, gap_events
+            return output_samples, gap_events
         
-        return None, []
+        return [], []
 
     def _fill_limit(self, dtype) -> int:
-        """Longest gap zero-filled for samples of `dtype`: max_fill_samples,
-        capped by fill_byte_budget bytes."""
-        itemsize = max(1, np.dtype(dtype).itemsize)
-        return min(self.max_fill_samples, self.fill_byte_budget // itemsize)
+        """Longest gap zero-filled: max_fill_samples, whatever `dtype`."""
+        return self.max_fill_samples
+
+    def _implausible(self, ts_gap: int, after: RTPPacket) -> bool:
+        """True when host arrival times contradict a forward RTP gap
+        longer than PLAUSIBILITY_MIN_S (see there).  False when either
+        packet lacks an arrival time."""
+        gap_s = ts_gap / self.sample_rate
+        if gap_s <= self.PLAUSIBILITY_MIN_S:
+            return False
+        before = self._last_emitted_arrival
+        if before is None or after.arrival is None:
+            return False
+        elapsed = after.arrival - before
+        return abs(gap_s - elapsed) > max(1.0, 0.25 * gap_s)
 
     def _gap_event(self, ts_gap: int, position: int, packets_lost: int,
-                   limit: int) -> Optional[GapEvent]:
-        """The event for an RTP jump of ts_gap samples at `position`:
-        NETWORK_LOSS (filled at its true length) for a forward gap up to
-        `limit`; STREAM_INTERRUPTION (nothing filled, continuity broken)
-        for a longer forward gap or any backward jump.  Late and duplicate
-        packets never get here (process_packet drops them), so a backward
-        jump in sequence order means the RTP clock moved."""
+                   limit: int, after: RTPPacket) -> Optional[GapEvent]:
+        """The event for an RTP jump of ts_gap samples at `position`,
+        before packet `after`: NETWORK_LOSS (filled at its true length) for
+        a plausible forward gap up to `limit`; STREAM_INTERRUPTION (nothing
+        filled, continuity broken) for a longer forward gap
+        (gap_too_long), an implausible one (implausible_gap), or any
+        backward jump (rtp_backward).  Late and duplicate packets never get
+        here (process_packet drops them), so a backward jump in sequence
+        order means the RTP clock moved."""
         if ts_gap == 0:
             return None
-        if ts_gap < 0 or ts_gap > limit:
+        reason, measured = None, None
+        if ts_gap < 0:
+            reason = EPOCH_RTP_BACKWARD
+        elif ts_gap > limit:
+            reason, measured = EPOCH_GAP_TOO_LONG, ts_gap
+        elif self._implausible(ts_gap, after):
+            reason, measured = EPOCH_IMPLAUSIBLE_GAP, ts_gap
+        if reason is not None:
             return GapEvent(
                 source=GapSource.STREAM_INTERRUPTION,
                 position_samples=position,
                 duration_samples=0,
                 timestamp_utc=datetime.now(timezone.utc).isoformat(),
                 packets_affected=packets_lost,
+                reason=reason,
+                measured_samples=measured,
             )
         self.stats.gaps_detected += 1
         logger.warning(
@@ -614,7 +688,7 @@ class PacketResequencer:
         ts_gap = self._ts_gap(next_pkt)
         return self._gap_event(ts_gap, position,
                                max(ts_gap, 0) // self.samples_per_packet,
-                               limit)
+                               limit, next_pkt)
     
     def _handle_lost_packet(self, earliest: RTPPacket, position: int,
                             limit: int) -> Optional[GapEvent]:
@@ -623,7 +697,7 @@ class PacketResequencer:
         emits and counts the fill and the packet."""
         ts_gap = self._ts_gap(earliest)
         packets_lost = (earliest.sequence - self.next_expected_seq) & 0xFFFF
-        gap = self._gap_event(ts_gap, position, packets_lost, limit)
+        gap = self._gap_event(ts_gap, position, packets_lost, limit, earliest)
         if gap is not None and gap.source is GapSource.NETWORK_LOSS:
             logger.warning(
                 f"Lost packet recovery: skip to seq={earliest.sequence}, "
@@ -638,7 +712,18 @@ class PacketResequencer:
     
     def flush(self) -> Tuple[np.ndarray, List[GapEvent]]:
         """
-        Flush remaining packets in buffer (for shutdown).
+        Flush remaining packets in buffer (for shutdown).  Returns an empty
+        complex64 array when nothing is left.  See flush_pieces.
+        """
+        pieces, gap_events = self.flush_pieces()
+        if pieces:
+            return materialize(pieces), gap_events
+        return np.array([], dtype=np.complex64), gap_events
+
+    def flush_pieces(self) -> Tuple[List[Piece], List[GapEvent]]:
+        """
+        Flush remaining packets in buffer (for shutdown), as pieces (see
+        process_packet_pieces; empty when nothing is left).
         
         Returns buffered samples in sequence order (wrap-safe, from
         next_expected_seq) with any gaps filled, counted and labelled
@@ -649,23 +734,19 @@ class PacketResequencer:
         `pending` stays true, and each call returns the next chunk, which
         opens with the interruption event.
         """
-        samples, gap_events = None, []
+        pieces, gap_events = [], []
         if self._resync_pending is not None and not self.buffer:
             self._apply_resync()
         if self.initialized:
-            samples, gap_events = self._try_output(force=True)
-        if samples is None and self._resync_pending is not None:
+            pieces, gap_events = self._try_output(force=True)
+        if not pieces and self._resync_pending is not None:
             self._apply_resync()
-            samples, gap_events = self._try_output(force=True)
-        if samples is None:
+            pieces, gap_events = self._try_output(force=True)
+        if not pieces:
             # Nothing left to emit: drop whatever remains.
             self.buffer.clear()
             self.buffer_seq_nums.clear()
-        
-        if samples is not None:
-            return samples, gap_events
-        
-        return np.array([], dtype=np.complex64), gap_events
+        return pieces, gap_events
     
     @property
     def pending(self) -> bool:
@@ -694,3 +775,4 @@ class PacketResequencer:
         self._interrupt_next = False
         self._line_anchor = None
         self._filled_seqs.clear()
+        self._last_emitted_arrival = None
