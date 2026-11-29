@@ -9,8 +9,11 @@ counters on the stream's StreamQuality.
 
 Gap positions: a GapEvent's position_samples counts every sample emitted
 since the stream began.  The assembler counts the same way (delivered plus
-buffered), so it reads the resequencer's positions directly; that holds
-while one resequencer feeds one assembler from the stream's first sample.
+buffered), so it reads the resequencer's positions directly while one
+resequencer feeds it from the stream's first sample.  A fresh resequencer
+counts from 0 again: the stream calls resequencer_replaced() when it builds
+one, and the assembler offsets that resequencer's positions by the samples
+it had taken before.
 """
 
 import dataclasses
@@ -36,8 +39,8 @@ def _length(piece) -> int:
 
 
 class _PendingGap:
-    """A gap event waiting for delivery; a fill keeps its undelivered part
-    in (pos, remaining)."""
+    """A gap event waiting for delivery; an event that carries zeros keeps
+    its undelivered part in (pos, remaining)."""
     __slots__ = ("event", "pos", "remaining", "first_share")
 
     def __init__(self, event: GapEvent, pos: int):
@@ -48,8 +51,10 @@ class _PendingGap:
 
     @property
     def splits(self) -> bool:
-        return (self.event.source is GapSource.NETWORK_LOSS
-                and self.event.duration_samples > 0)
+        """True for every event that carries zeros (a NETWORK_LOSS fill, a
+        RADIOD_BLOCK_DROP): it splits into per-delivery shares, so none of
+        its zeros spill past the delivery that holds them."""
+        return self.event.duration_samples > 0
 
 
 class DeliveryAssembler:
@@ -74,6 +79,10 @@ class DeliveryAssembler:
         self._pending_rtp_start: Optional[int] = None
         self._next_epoch = (EPOCH_START, None)
         self._delivered_any = False
+        # Samples taken by add() in all, and the offset added to the
+        # positions of the current resequencer (see resequencer_replaced).
+        self._samples_in = 0
+        self._pos_offset = 0
 
     # ── public ──
 
@@ -103,13 +112,13 @@ class DeliveryAssembler:
         # Gap events are kept even from a call that carried no samples.
         base = quality.total_samples_delivered + self._buffered
         for g in gaps:
-            pos = g.position_samples
+            pos = g.position_samples + self._pos_offset
             if g.source is GapSource.STREAM_INTERRUPTION and n_new:
                 if pos != base:
                     logger.warning(
-                        f"DeliveryAssembler: interruption at sample {pos} "
-                        f"does not open its emission (sample {base}); "
-                        f"placing it at {base}")
+                        "DeliveryAssembler: interruption at sample %d does "
+                        "not open its emission (sample %d); placing it at %d",
+                        pos, base, base)
                 pos = base
             self._gaps.append(_PendingGap(g, pos))
 
@@ -122,6 +131,7 @@ class DeliveryAssembler:
             if _length(p):
                 self._pieces.append([p, isinstance(p, ZeroRun)])
         self._buffered += n_new
+        self._samples_in += n_new
         self._emissions += 1
 
         count_due = self._emissions >= self.deliver_interval
@@ -146,8 +156,20 @@ class DeliveryAssembler:
         is buffered first: the buffered samples belong to the old epoch.
         Before the first delivery ever, the stream has not started yet, so
         epoch 1 still opens with reason `start`."""
+        if self._buffered:
+            logger.warning(
+                "DeliveryAssembler: new epoch (%s) with %d samples still "
+                "buffered; they will open the new epoch", reason,
+                self._buffered)
         if self._delivered_any:
             self._next_epoch = (reason, measured_gap_samples)
+
+    def resequencer_replaced(self) -> None:
+        """The stream built a fresh resequencer, whose positions count from
+        0 again.  From now on, offset its gap positions by every sample
+        this assembler has taken, so they keep naming true stream
+        offsets."""
+        self._pos_offset = self._samples_in
 
     # ── internals ──
 
@@ -187,6 +209,15 @@ class DeliveryAssembler:
         shares, new_events, keep = [], 0, []
         for pg in self._gaps:
             if pg.splits:
+                if pg.pos + pg.remaining <= start:
+                    # Its zeros lie wholly in samples already delivered:
+                    # a position from a resequencer the assembler was not
+                    # told about.  A zero-length share would mislead.
+                    logger.warning(
+                        "DeliveryAssembler: dropping %s gap at %d (+%d), "
+                        "which lies before the delivery start %d",
+                        pg.event.source.value, pg.pos, pg.remaining, start)
+                    continue
                 take = max(0, min(pg.pos + pg.remaining, end)
                            - max(pg.pos, start))
                 if take == 0 and pg.pos >= end:

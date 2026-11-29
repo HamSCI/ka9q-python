@@ -244,3 +244,56 @@ def test_a_delivery_never_aliases_a_packet_buffer():
     samples = sink.got[0][0]
     assert not np.shares_memory(samples, packet)
     check_positions(sink.got)
+
+
+def block_drop(pos, n):
+    return GapEvent(source=GapSource.RADIOD_BLOCK_DROP, position_samples=pos,
+                    duration_samples=n, timestamp_utc="t", packets_affected=2)
+
+
+def test_a_block_drop_splits_into_per_delivery_shares():
+    """R9(a): radiod's zero block carries zeros like a fill, so its event
+    splits across the deliveries it spans; no share spills past its own."""
+    asm = DeliveryAssembler(RATE, deliver_interval=10)
+    q, sink = StreamQuality(), Sink()
+    head, run = RATE // 2, RATE
+    zeros = np.zeros(run, dtype=np.float32)
+    asm.add([ramp(0, head), zeros, ramp(head + run, head)],
+            [block_drop(head, run)], 0, q, sink)
+    asm.flush(q, sink)
+    shares = [(g, qq) for _, qq in sink.got for g in qq.batch_gaps]
+    assert [(g.position_samples, g.duration_samples) for g, _ in shares] \
+        == [(head, CAP - head), (CAP, run - (CAP - head))]
+    assert [g.packets_affected for g, _ in shares] == [2, 0]
+    for g, qq in shares:
+        assert qq.batch_start_sample <= g.position_samples
+        assert (g.position_samples + g.duration_samples
+                <= qq.batch_start_sample + qq.batch_samples_delivered)
+    assert q.total_gaps_filled == run
+    assert q.total_gap_events == 1
+
+
+def test_a_fill_lying_before_the_delivery_is_dropped_with_a_warning(caplog):
+    """R9(b): a fill whose range lies wholly before the delivery start (a
+    fresh resequencer counting from 0 without resequencer_replaced) is
+    dropped, not sent as a zero-length share."""
+    asm = DeliveryAssembler(RATE, deliver_interval=1)
+    q, sink = StreamQuality(), Sink()
+    asm.add([ramp(0, 500)], [], 0, q, sink)
+    with caplog.at_level("WARNING", logger="ka9q._delivery"):
+        asm.add([np.ones(100, np.float32), ZeroRun(50, F32)],
+                [fill(100, 50)], 500, q, sink)
+    assert sink.got[-1][1].batch_gaps == []
+    assert any("before" in r.getMessage() for r in caplog.records)
+
+
+def test_new_epoch_warns_when_samples_sit_buffered(caplog):
+    """R9(c)."""
+    asm = DeliveryAssembler(RATE, deliver_interval=10)
+    q, sink = StreamQuality(), Sink()
+    asm.add([ramp(0, 100)], [], 0, q, sink)
+    asm.flush(q, sink)
+    asm.add([ramp(100, 100)], [], 100, q, sink)
+    with caplog.at_level("WARNING", logger="ka9q._delivery"):
+        asm.new_epoch("x")
+    assert any("buffered" in r.getMessage() for r in caplog.records)
