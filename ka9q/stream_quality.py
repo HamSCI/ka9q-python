@@ -19,6 +19,13 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 from enum import Enum
 
+EPOCH_START = "start"
+EPOCH_SEQUENCE_RESTART = "sequence_restart"
+EPOCH_RTP_BACKWARD = "rtp_backward"
+EPOCH_GAP_TOO_LONG = "gap_too_long"
+EPOCH_IMPLAUSIBLE_GAP = "implausible_gap"
+EPOCH_CHANNEL_RECREATED = "channel_recreated"
+
 
 class GapSource(Enum):
     """
@@ -83,6 +90,12 @@ class GapEvent:
     
     packets_affected: int = 0
     """Number of packets involved (for NETWORK_LOSS)"""
+
+    reason: str = ""
+    """Why continuity broke (one of the EPOCH_* constants), or empty"""
+
+    measured_samples: Optional[int] = None
+    """Measured size of the discontinuity in samples, when known"""
     
     def to_dict(self) -> dict:
         """Serialize for JSON/storage"""
@@ -92,6 +105,8 @@ class GapEvent:
             'duration_samples': self.duration_samples,
             'timestamp_utc': self.timestamp_utc,
             'packets_affected': self.packets_affected,
+            'reason': self.reason,
+            'measured_samples': self.measured_samples,
         }
 
 
@@ -160,6 +175,9 @@ class StreamQuality:
     the true RTP of every delivered sample."""
     
     last_rtp_timestamp: int = 0
+    """RTP timestamp of most recent packet.  This is the last packet
+    RECEIVED, not the last sample delivered; label samples from
+    `delivered_rtp_start`."""
     
     # RTP timestamp of the FIRST sample of the delivered batch, from the
     # resequencer's emission tracking (gap fills included) — the truthful
@@ -169,10 +187,23 @@ class StreamQuality:
     # RECEIVED packet's header and desynchronizes from delivered samples
     # under loss.
     delivered_rtp_start: object = None
-    """RTP timestamp of most recent packet"""
     
     sample_rate: int = 0
     """Sample rate in Hz (for RTP timestamp conversion)"""
+
+    # === Epoch (stream-break contract) ===
+    epoch: int = 0
+    """Counter of continuity epochs; increments when a delivery does not
+    continue the previous one"""
+
+    epoch_reason: str = ""
+    """Why the current epoch opened (one of the EPOCH_* constants)"""
+
+    epoch_start: bool = False
+    """True on the first delivery of a new epoch"""
+
+    measured_gap_samples: Optional[int] = None
+    """Measured size of the break that opened this epoch, when known"""
     
     @property
     def completeness_pct(self) -> float:
@@ -218,6 +249,12 @@ class StreamQuality:
             'first_rtp_timestamp': self.first_rtp_timestamp,
             'last_rtp_timestamp': self.last_rtp_timestamp,
             'sample_rate': self.sample_rate,
+
+            # Epoch
+            'epoch': self.epoch,
+            'epoch_reason': self.epoch_reason,
+            'epoch_start': self.epoch_start,
+            'measured_gap_samples': self.measured_gap_samples,
         }
     
     def copy(self) -> 'StreamQuality':
