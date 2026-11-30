@@ -293,3 +293,15 @@ def test_a_quiet_re_ask_with_nothing_changed_fires_nothing():
     """A quiet re-ask that gets the same SSRC and encoding stays quiet."""
     result, reasons = _run([Packets(5), Silence(45), Packets(5)])
     assert (len(result.dropped), result.restored) == (1, 1), result.dropped
+
+
+def test_a_quiet_re_ask_log_names_the_reason_not_silence(caplog):
+    """A wedge that outlasts its restore re-asks quietly; the log must not
+    call the slot silent, since packets keep arriving."""
+    caplog.set_level(logging.INFO, logger="ka9q.multi_stream")
+    _run([Packets(5), Repeat(60), Packets(5)])
+    quiet = [r.getMessage() for r in caplog.records
+             if "re-asking quietly" in r.getMessage()]
+    assert quiet, "no quiet re-ask happened"
+    assert not [m for m in quiet if "silent" in m], quiet
+    assert all("no output" in m for m in quiet), quiet

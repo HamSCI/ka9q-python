@@ -868,11 +868,12 @@ class MultiStream:
 
     def _handle_drop(self, ssrc: int, slot: _ChannelSlot, reason: str) -> None:
         if slot.restore_unconfirmed:
-            # No packet since the last restore: the same outage goes on.
-            # Re-ask radiod, but tell nobody again.
+            # The health check has not seen the slot healthy since its
+            # restore (silence, a wedge or a gap storm): the same outage
+            # goes on.  Re-ask radiod, but tell nobody again.
             logger.info(
-                f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz still "
-                f"silent since its restore ({reason}); re-asking quietly"
+                f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz not healthy "
+                f"since its restore ({reason}); re-asking quietly"
             )
             slot.quiet_drop = True
             slot.dropped = True
