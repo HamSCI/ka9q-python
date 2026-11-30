@@ -228,7 +228,7 @@ ka9q-python's "actors" are its consumers and the protocol it tracks:
   RTP timestamp of its FIRST sample (`StreamQuality.delivered_rtp_start`,
   gap fills included), computed from the resequencer's emission tracking.
   Consumers labelling samples SHALL prefer it over `last_rtp_timestamp`
-  (the last RECEIVED packet's header), which desynchronizes from the
+  (the last RECEIVED packet's header; never label from it), which desynchronizes from the
   delivered stream under loss. (2026-08-11; hf-timestd T6 origin slips.)
 - `KQP-Q-004` `[CODE]` ✅ `ManagedStream` SHALL recover automatically from
   radiod restart and network interruption without consumer intervention.

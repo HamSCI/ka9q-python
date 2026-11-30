@@ -2,7 +2,7 @@
 
 > **Audience:** all
 > **Status:** current
-> **Verified against:** ka9q-python 95098cf on 2026-11-21 — docs
+> **Verified against:** ka9q-python e71b9ba on 2026-11-29 — docs
 > **Canonical for:** the map of this repo's docs
 
 ka9q-python is a library (also on PyPI) in the HamSCI sigmond suite. ★ = canonical; when two docs disagree the ★ one wins.
@@ -19,6 +19,7 @@ Suite-wide front door: [HamSCI/sigmond docs](https://github.com/HamSCI/sigmond/b
 | [CLI_GUIDE.md](CLI_GUIDE.md) ★ | operator/contributor | the `ka9q` command |
 | [TUI_GUIDE.md](TUI_GUIDE.md) ★ | operator/contributor | the terminal UI for a live radiod |
 | [MULTI_STREAM.md](MULTI_STREAM.md) ★ | contributor | MultiStream, the shared-socket receiver |
+| [STREAM_CONTRACT.md](STREAM_CONTRACT.md) ★ | contributor | the stream-break contract: epochs, fills, restores, and how a client tests against them |
 | [RTP_TIMING_SUPPORT.md](RTP_TIMING_SUPPORT.md) ★ | contributor | GPS_TIME and RTP_TIMESNAP: RTP timestamps to UTC |
 | [SECURITY.md](SECURITY.md) ★ | all | the security model to assume with radiod's control protocol |
 | [TESTING_GUIDE.md](TESTING_GUIDE.md) ★ | contributor | running the test suite |

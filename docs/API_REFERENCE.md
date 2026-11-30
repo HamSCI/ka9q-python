@@ -1,7 +1,7 @@
 # API Reference — ka9q-python
 
 Reference for every public symbol exported from `ka9q/__init__.py`
-(version 3.9.0).
+(see `ka9q.__version__`).
 
 The package is installed as `ka9q-python` and imported as `ka9q`:
 
@@ -550,7 +550,8 @@ Dataclass with `state`, `total_drops`, `total_restorations`,
 
 ### `MultiStream`
 
-Source: [multi_stream.py](../ka9q/multi_stream.py). A single receive
+Source: [multi_stream.py](../ka9q/multi_stream.py). The delivery and
+drop/restore promises: [STREAM_CONTRACT.md](STREAM_CONTRACT.md). A single receive
 socket demultiplexes many SSRCs; every channel on the same multicast
 group shares one kernel copy and one thread. Use this for 10+
 channels to avoid the N-socket per-packet-copy cost.
@@ -687,15 +688,41 @@ class StreamQuality:
     stream_start_utc: str
     last_packet_utc: str
     first_rtp_timestamp: int
-    last_rtp_timestamp: int
+    last_rtp_timestamp: int          # last packet RECEIVED; do not label with it
+    delivered_rtp_start: int | None  # RTP of this delivery's first sample
     sample_rate: int
+    # epoch (stream-break contract)
+    epoch: int
+    epoch_reason: str
+    epoch_start: bool
+    measured_gap_samples: int | None
 ```
+
+> **Warning:** label samples from `delivered_rtp_start` (plus the sample
+> index, masked to 32 bits), never from `last_rtp_timestamp`. The latter
+> names the last packet *received*. Under loss and during a fill it drifts
+> from the samples delivered.
+
+Epoch fields: a delivery either continues the last one or opens a new epoch
+(`epoch_start` is `True`, `epoch` rises by one). `epoch_reason` is one of
+the `EPOCH_*` constants, exported from `ka9q`: `EPOCH_START`,
+`EPOCH_SEQUENCE_RESTART`, `EPOCH_RTP_BACKWARD`, `EPOCH_GAP_TOO_LONG`,
+`EPOCH_IMPLAUSIBLE_GAP`, `EPOCH_CHANNEL_RECREATED`. `measured_gap_samples`
+holds the size of the break when the library measured it. No delivery holds
+more than one second of samples. The full promise, the reasons table and the
+four client rules are in [STREAM_CONTRACT.md](STREAM_CONTRACT.md).
 
 Properties: `completeness_pct`, `has_gaps`. Methods: `to_dict()`,
 `copy()`.
 
+`GapEvent` also carries `reason: str` (an `EPOCH_*` constant on a
+`STREAM_INTERRUPTION`, else empty) and `measured_samples: int | None` (the
+measured size of the discontinuity, when known). A fill longer than one
+delivery splits into one share per delivery in `batch_gaps`.
+
 `GapSource` enum: `NETWORK_LOSS`, `RESEQUENCE_TIMEOUT`,
-`EMPTY_PAYLOAD`, `STREAM_START`, `STREAM_INTERRUPTION`. Applications
+`RADIOD_BLOCK_DROP`, `EMPTY_PAYLOAD`, `STREAM_START`,
+`STREAM_INTERRUPTION`. Applications
 may define their own gap kinds separately.
 
 `GapEvent(source, position_samples, duration_samples, timestamp_utc,
@@ -720,8 +747,35 @@ Also: `reset()`, `get_stats() -> dict`. Signed 32-bit arithmetic
 tolerates RTP timestamp wrap. Fragmented IQ packets are handled by
 using the *actual* sample count per packet, not the nominal one.
 
-`RTPPacket(sequence, timestamp, ssrc, samples, wallclock=None)` —
-parsed packet ready for the resequencer.
+`process_packet` and `flush` materialise every fill, so they keep a fill
+byte budget (`DEFAULT_FILL_BYTE_BUDGET`, 64 MiB; constructor argument
+`fill_byte_budget`): a gap whose zeros would exceed it opens an epoch
+(`gap_too_long`). The streams use the pieces form instead (`from ka9q.resequencer import ZeroRun, materialize`):
+
+- `process_packet_pieces(packet) -> (pieces, gap_events)` and
+  `flush_pieces()` return a list of arrays and `ZeroRun` entries. A fill
+  comes back as a `ZeroRun`, a count that costs no memory, and the 60 s
+  limit (`DEFAULT_MAX_FILL_SECONDS`; constructor argument
+  `max_fill_seconds`) applies with no byte cap.
+- `ZeroRun(n, dtype)` — a zero fill of `n` samples.
+- `materialize(pieces) -> np.ndarray | None` — one array from a piece list.
+
+`RTPPacket(sequence, timestamp, ssrc, samples, wallclock=None,
+arrival=None)` — parsed packet ready for the resequencer. `arrival` is the
+host receive time (`time.monotonic()` domain). It only judges whether a long
+gap is plausible; it never labels a sample.
+
+### `ka9q.testing`
+
+Source: [testing/](../ka9q/testing/). The replay harness for the
+stream-break contract: `replay(scenario, on_samples=None,
+on_stream_dropped=None, on_stream_restored=None, sample_rate=12000,
+samples_per_packet=240, is_iq=False) -> ReplayResult`, the `SCENARIOS`
+dict, `Scenario`, the step types (`Packets`, `Silence`, `Repeat`,
+`GapStorm`, `RadiodRestart`, `RtpJump`, `SequenceRestart`, `StartRtpNear`,
+`ChannelReaped`), `ReplayResult` (`deliveries`, `dropped`, `restored`) and
+`expected_sample(rtp, is_iq=False)`. See
+[STREAM_CONTRACT.md](STREAM_CONTRACT.md#testing-a-client-with-ka9qtesting).
 
 `ResequencerStats` — `packets_received`, `packets_resequenced`,
 `packets_duplicate`, `gaps_detected`, `samples_output`,
@@ -845,6 +899,9 @@ pre-filter IQ before passing to other detectors. Call
 ```python
 cal = BpskPpsCalibrator(sample_rate=24000)
 def on_samples(samples, quality):
+    # last_rtp_timestamp names the last packet received, not these samples;
+    # under loss it mislabels them.  Prefer delivered_rtp_start (see
+    # STREAM_CONTRACT.md).
     r = cal.process_samples(samples, quality.last_rtp_timestamp)
     if r is not None:
         for ch in other_channels:

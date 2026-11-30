@@ -117,6 +117,29 @@ populated for book-keeping.
 Exceptions in the callback are caught and logged — they do not kill
 the receive thread.
 
+Every delivery continues the last one or opens an epoch
+(`quality.epoch_start`, `quality.epoch_reason`). A delivery holds at most
+one second of samples. The callback runs on the receive thread, which
+serves every channel in the group: never block it. The rules a client
+follows, and the exact promise, live in
+[STREAM_CONTRACT.md](STREAM_CONTRACT.md).
+
+> **Warning:** label samples from `quality.delivered_rtp_start`, not
+> `quality.last_rtp_timestamp`. The latter names the last packet received,
+> and it drifts from the delivered samples under loss.
+
+### Drop and restore
+
+The health monitor drops a channel that goes silent, stops producing
+output, never sends a first packet, or shows a sustained gap storm. It
+fires `on_stream_dropped(reason)` once per outage, then calls
+`ensure_channel` on each health check until radiod answers. On success it
+fires `on_stream_restored(channel_info)`. The receive thread applies the
+restore within about a second. When radiod's clock survived (same SSRC and
+encoding), the stream keeps its line, and an outage under 60 s stays one
+epoch at its true length. A new SSRC or encoding opens an epoch with reason
+`channel_recreated`. See [STREAM_CONTRACT.md](STREAM_CONTRACT.md#restore-semantics-multistream).
+
 ---
 
 ## Example: 2-channel smoke test
@@ -282,5 +305,7 @@ Based on the current source ([`ka9q/multi_stream.py`](../ka9q/multi_stream.py)):
   RTP, emits gap events.
 - [`StreamQuality`](../ka9q/stream_quality.py) — per-delivery metadata
   passed to every `on_samples` call.
+- [STREAM_CONTRACT.md](STREAM_CONTRACT.md) — what a delivery promises, and
+  how to test a client against it.
 - [RECIPES.md § Recipe 2](RECIPES.md#recipe-2--fixed-sets-of-same-type-channels-wspr-psk-ft8-timing)
   — end-to-end recorder pattern.

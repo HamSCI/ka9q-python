@@ -1,5 +1,63 @@
 # Changelog
 
+## 3.31.0 (2026-11-30)
+
+### The stream-break contract
+
+`RadiodStream`, `ManagedStream` and `MultiStream` now keep one promise:
+every call to `on_samples` continues the previous one or opens an epoch.
+The full text, with the four rules a client follows, is in
+[docs/STREAM_CONTRACT.md](docs/STREAM_CONTRACT.md).
+
+**What a client may rely on**
+
+- Within an epoch, `delivered_rtp_start` (masked to 32 bits) and
+  `batch_start_sample` continue exactly from the previous delivery.
+- A delivery that does not continue the last one has `epoch_start = True`.
+  `StreamQuality.epoch` counts epochs, `epoch_reason` says why (`start`,
+  `sequence_restart`, `rtp_backward`, `gap_too_long`, `implausible_gap`,
+  `channel_recreated`) and `measured_gap_samples` gives the size of the
+  break when the library measured it. The reasons are exported as
+  `EPOCH_*` constants. `GapEvent` gains `reason` and `measured_samples`.
+- No delivery holds more than one second of samples.
+- The library fills a gap of up to 60 s at its true length, at every sample
+  rate, and reports every inserted zero in `batch_gaps`. A fill longer than
+  one delivery splits into one share per delivery.
+- `MultiStream` fires `on_stream_dropped` once per outage and
+  `on_stream_restored` when `ensure_channel` succeeds. A channel that never
+  sends a first packet drops once.
+- `on_samples` runs only on the receive thread.
+
+**What changed for a client**
+
+- Deliveries never exceed one second. A long fill used to arrive as one
+  large array.
+- A fill over 60 s, or one the host clock contradicts, now opens an epoch
+  (`gap_too_long`, `implausible_gap`) instead of filling. Clients that
+  assumed a continuous stream must start new state at `epoch_start`.
+- A restore keeps the line when radiod's clock survived (same SSRC and
+  encoding): the outage stays inside one epoch at its true length. A new
+  SSRC or encoding opens `channel_recreated`. The receive thread applies a
+  restore within about a second of `ensure_channel` succeeding.
+- Lifecycle callbacks fire once per outage. Quiet re-asks of radiod during
+  the same outage no longer fire them again; the outage ends when the
+  monitor sees the channel healthy.
+- Kernel receive timestamps (`SO_TIMESTAMPNS`) judge whether a long gap is
+  plausible. They never label a sample.
+- `PacketResequencer.process_packet` and `flush` keep a fill byte budget
+  (64 MiB); the streams use the new `process_packet_pieces` and
+  `flush_pieces`, which return a `ZeroRun` count for a fill and have no
+  byte cap. `RTPPacket` gains `arrival`.
+- `raw_payloads=True` stays outside the contract.
+
+### Added
+
+- `ka9q.testing`: `replay()`, `SCENARIOS`, `Scenario`, the step types and
+  `expected_sample()`. A client replays scripted breaks into its own
+  `on_samples` with no sockets or threads.
+- Docs: `docs/STREAM_CONTRACT.md`. Labelling samples from
+  `last_rtp_timestamp` now carries a warning; use `delivered_rtp_start`.
+
 ## 3.30.1 (2026-11-29)
 
 ### Fixed
