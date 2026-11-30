@@ -44,7 +44,8 @@ from ._rxstamp import enable_rx_timestamps, recv_stamped
 from .discovery import ChannelInfo
 from .rtp_recorder import RTPHeader, parse_rtp_header, rtp_to_utc
 from .resequencer import PacketResequencer, RTPPacket
-from .stream_quality import GapSource, GapEvent, StreamQuality
+from .stream_quality import (EPOCH_CHANNEL_RECREATED, GapEvent, GapSource,
+                             StreamQuality)
 from .types import Encoding
 
 logger = logging.getLogger(__name__)
@@ -367,6 +368,10 @@ class RadiodStream:
         self._sample_buffer: List[bytes] = []
         self._gap_buffer: List[GapEvent] = []
         self._packets_since_delivery = 0
+
+        # The last epoch of a stream this one replaces (ManagedStream sets
+        # it before start()); 0 = a stream of its own, opening epoch 1.
+        self._epoch_carry = 0
         
         # Socket and threading
         self._socket: Optional[socket.socket] = None
@@ -412,6 +417,13 @@ class RadiodStream:
         self.resequencer.reset()
         self._assembler = DeliveryAssembler(self.channel.sample_rate,
                                             self.deliver_interval_packets)
+        if self._epoch_carry:
+            # This stream replaces one that delivered: continue its epoch
+            # count and open the next epoch as channel_recreated.  Totals
+            # and batch_start_sample start again from 0.
+            self._assembler.continue_epochs(self._epoch_carry,
+                                            EPOCH_CHANNEL_RECREATED,
+                                            self.quality)
         
         # Start receive thread
         self._running = True

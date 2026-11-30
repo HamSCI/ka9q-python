@@ -175,6 +175,18 @@ class DeliveryAssembler:
         if self._delivered_any:
             self._next_epoch = (reason, measured_gap_samples)
 
+    def continue_epochs(self, last_epoch: int, reason: str,
+                        quality: StreamQuality) -> None:
+        """Continue the epoch count of a stream this one replaces.  Before
+        this assembler's first delivery: quality.epoch takes the old
+        stream's last epoch, so the first delivery opens epoch
+        last_epoch + 1 with `reason` instead of epoch 1 `start`."""
+        if self._delivered_any or last_epoch <= 0:
+            return
+        quality.epoch = last_epoch
+        self._next_epoch = (reason, None)
+        self._rebase_anchor = True
+
     def resequencer_replaced(self) -> None:
         """The stream built a fresh resequencer, whose positions count from
         0 again.  From now on, offset its gap positions by every sample

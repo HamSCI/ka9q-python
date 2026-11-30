@@ -207,6 +207,10 @@ class ManagedStream:
         
         # Aggregate quality across stream restarts
         self._total_quality = StreamQuality()
+        # The last epoch the replaced RadiodStream delivered, so its
+        # successor continues the count (stream-break contract).  0 at
+        # start(): a fresh start opens epoch 1.
+        self._epoch_carry = 0
     
     def start(self) -> ChannelInfo:
         """
@@ -232,6 +236,7 @@ class ManagedStream:
         self._state = StreamState.STARTING
         self._stats.state = StreamState.STARTING
         self._running = True
+        self._epoch_carry = 0
         
         # Establish initial channel
         self._channel = self._control.ensure_channel(
@@ -313,6 +318,9 @@ class ManagedStream:
             deliver_interval_packets=self._deliver_interval_packets,
             raw_payloads=self._raw_payloads,
         )
+        # A replacement after a drop continues the epoch count; its first
+        # delivery opens epoch `channel_recreated`.
+        self._stream._epoch_carry = self._epoch_carry
         self._stream.start()
         
         # Reset health tracking
@@ -332,6 +340,7 @@ class ManagedStream:
             self._total_quality.rtp_packets_received += quality.rtp_packets_received
             self._total_quality.total_samples_delivered += quality.total_samples_delivered
             self._total_quality.total_gap_events += quality.total_gap_events
+            self._epoch_carry = max(self._epoch_carry, quality.epoch)
             self._stream = None
     
     def _handle_samples(self, samples: np.ndarray, quality: StreamQuality):
