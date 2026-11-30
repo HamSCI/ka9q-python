@@ -88,9 +88,12 @@ class DeliveryAssembler:
         # positions of the current resequencer (see resequencer_replaced).
         self._samples_in = 0
         self._pos_offset = 0
-        # Set by new_epoch(): the next add() with samples re-bases
-        # quality.first_rtp_timestamp from its chunk label.
-        self._rebase_anchor = False
+        # Set by new_epoch(), and from the start: the next add() with
+        # samples re-bases quality.first_rtp_timestamp from its chunk
+        # label.  The stream sets the anchor from the first packet's
+        # header, but a first packet with an empty or unparseable payload
+        # delivers nothing; the first delivered sample is the anchor.
+        self._rebase_anchor = True
         # Gap events dropped past MAX_PENDING_GAP_EVENTS: in all, and since
         # the last warning.
         self.gap_events_dropped = 0

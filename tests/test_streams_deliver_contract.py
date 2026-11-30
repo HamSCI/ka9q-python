@@ -303,3 +303,24 @@ def test_multistream_anchors_a_quality_replaced_behind_a_stale_mirror():
     d.send(1, T1 + N, arrival=500.0 + N / RATE)
     assert d.slot.first_rtp_timestamp == T1
     check_labels(d.got[-1:])
+
+
+@pytest.mark.parametrize("make", DRIVERS)
+@pytest.mark.parametrize("first", [b"", b"\x01\x02\x03"],
+                         ids=["empty", "unparseable"])
+def test_first_rtp_timestamp_names_the_first_delivered_sample(make, first):
+    """Final review: a first packet whose payload is empty or unparseable
+    delivers nothing, so it must not anchor first_rtp_timestamp:
+    first_rtp_timestamp + total_samples_delivered names the next sample."""
+    d = make(deliver_interval=1)
+    bogus = _rtp(0, T0 - 50_000, [])[:12] + first
+    if isinstance(d, MultiDriver):
+        d.m._handle_datagram(bogus, now=1.0, arrival=99.0)
+    else:
+        d.rs._process_packet(bogus, arrival=99.0)
+    feed(d, [T0 + k * N for k in range(1, 6)])
+    d.stop()
+    assert d.got
+    assert d.quality.first_rtp_timestamp == T0 + N
+    assert d.first_rtp == T0 + N
+    check_labels(d.got)

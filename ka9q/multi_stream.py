@@ -666,7 +666,10 @@ class MultiStream:
             slot.last_output_time = slot.last_packet_time
         # The first-packet test reads the quality itself, not the
         # slot.first_rtp_timestamp mirror (whose 0 default could not mark
-        # "unset" on the quality either).
+        # "unset" on the quality either).  This header anchor holds only
+        # until the first samples: the assembler re-anchors on the first
+        # delivered chunk, in case this packet's payload is empty or
+        # unparseable.
         quality = slot.quality
         if quality.rtp_packets_received == 0:
             quality.first_rtp_timestamp = header.timestamp
