@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.31.1 (2026-11-30)
 
 ### Time that radiod skipped gets its own gap source
 
