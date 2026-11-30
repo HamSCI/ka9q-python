@@ -1816,6 +1816,7 @@ class RadiodControl:
                     gps_time=status.get("gps_time"),
                     rtp_timesnap=status.get("rtp_timesnap"),
                     encoding=status.get("encoding", 0),
+                    filter_drops=status.get("filter_drops"),
                 )
         finally:
             try:

@@ -145,6 +145,32 @@ class TestNativeDiscovery(unittest.TestCase):
         self.assertEqual(channel.sample_rate, 12000)
         self.assertAlmostEqual(channel.snr, 12.5)
     
+    @patch('ka9q.discovery.resolve_multicast_address')
+    @patch('ka9q.discovery._create_status_listener_socket')
+    @patch('ka9q.discovery.select.select')
+    def test_native_discovery_carries_filter_drops(self, mock_select, mock_create_socket, mock_resolve):
+        """A real status packet's FILTER_DROPS reaches ChannelInfo.filter_drops
+        (it read None before: only StatusListener set it)."""
+        from ka9q.control import RadiodControl, encode_int, encode_eol
+        mock_resolve.return_value = "239.1.2.3"
+        mock_socket = MagicMock()
+        mock_create_socket.return_value = mock_socket
+        buf = bytearray([0])
+        encode_int(buf, StatusType.OUTPUT_SSRC, 14074000)
+        encode_int(buf, StatusType.FILTER_DROPS, 318)
+        encode_eol(buf)
+        mock_socket.recvfrom.return_value = (bytes(buf), ('239.1.2.3', 5006))
+        calls = [0]
+        def sel(*a, **k):
+            calls[0] += 1
+            return ([mock_socket], [], []) if calls[0] == 1 else ([], [], [])
+        mock_select.side_effect = sel
+        time_values = [0.0, 0.1, 0.2, 1.0, 1.0, 1.0, 1.0]
+        with patch.object(RadiodControl, '_connect', return_value=None):
+            with patch('ka9q.discovery.time.time', side_effect=time_values):
+                channels = discover_channels_native("test.local", listen_duration=0.5)
+        self.assertEqual(channels[14074000].filter_drops, 318)
+
     @patch('ka9q.control.RadiodControl')
     @patch('ka9q.discovery.select.select')
     def test_native_discovery_skips_non_status_packets(self, mock_select, mock_control_class):

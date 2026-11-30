@@ -64,6 +64,13 @@ rising across a restore. Only a new `start()` begins again at epoch 1.
   share, and no share names a zero that is not there.
 - **Zeros from radiod.** A block that radiod dropped and zero-filled appears
   as a `RADIOD_BLOCK_DROP` gap in the same way.
+- **Time that radiod skipped.** When the RTP timestamp jumps forward while the
+  sequence number stays contiguous, radiod skipped the time itself (a lapped
+  output filter since ka9q-radio PR #304, which also sets the RTP marker bit).
+  The library fills the jump with zeros at its true length and reports it as a
+  `RADIOD_SKIP` gap with `packets_affected` 0. The epoch continues: the RTP
+  time base stays unbroken. A jump past the fill bound opens a `gap_too_long`
+  epoch instead, and a backward jump an `rtp_backward` epoch.
 
 ### Restore semantics (`MultiStream`)
 

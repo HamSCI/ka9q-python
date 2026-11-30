@@ -658,10 +658,13 @@ class PacketResequencer:
         return abs(gap_s - elapsed) > max(1.0, 0.25 * gap_s)
 
     def _gap_event(self, ts_gap: int, position: int, packets_lost: int,
-                   limit: int, after: RTPPacket) -> Optional[GapEvent]:
+                   limit: int, after: RTPPacket,
+                   fill_source: GapSource = GapSource.NETWORK_LOSS
+                   ) -> Optional[GapEvent]:
         """The event for an RTP jump of ts_gap samples at `position`,
-        before packet `after`: NETWORK_LOSS (filled at its true length) for
-        a plausible forward gap up to `limit`; STREAM_INTERRUPTION (nothing
+        before packet `after`: `fill_source` (NETWORK_LOSS or RADIOD_SKIP,
+        filled at its true length) for a plausible forward gap up to
+        `limit`; STREAM_INTERRUPTION (nothing
         filled, continuity broken) for a longer forward gap
         (gap_too_long), an implausible one (implausible_gap), or any
         backward jump (rtp_backward).  Late and duplicate packets never get
@@ -690,10 +693,10 @@ class PacketResequencer:
         self.stats.gaps_detected += 1
         logger.warning(
             f"Gap: {ts_gap} samples ({ts_gap / self.sample_rate * 1000:.1f}ms), "
-            f"~{packets_lost} packets"
+            f"~{packets_lost} packets ({fill_source.value})"
         )
         return GapEvent(
-            source=GapSource.NETWORK_LOSS,
+            source=fill_source,
             position_samples=position,
             duration_samples=ts_gap,
             timestamp_utc=datetime.now(timezone.utc).isoformat(),
@@ -707,11 +710,16 @@ class PacketResequencer:
         `position`, using KA9Q signed 32-bit arithmetic (handles RTP wrap):
         - Positive difference = forward gap (fill with zeros up to `limit`)
         - Negative difference = backward jump (STREAM_INTERRUPTION)
+
+        The sequence is contiguous, so no packet went missing: radiod
+        skipped the time itself (a lapped output filter since ka9q-radio
+        PR #304, which also sets the RTP marker bit; or an input-count
+        jump).  The fill is labelled RADIOD_SKIP with no packets affected,
+        and opens no new epoch: the RTP time base stays continuous.
         """
         ts_gap = self._ts_gap(next_pkt)
-        return self._gap_event(ts_gap, position,
-                               max(ts_gap, 0) // self.samples_per_packet,
-                               limit, next_pkt)
+        return self._gap_event(ts_gap, position, 0, limit, next_pkt,
+                               fill_source=GapSource.RADIOD_SKIP)
     
     def _handle_lost_packet(self, earliest: RTPPacket, position: int,
                             limit: int) -> Optional[GapEvent]:

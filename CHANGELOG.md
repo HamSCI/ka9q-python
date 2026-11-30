@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Time that radiod skipped gets its own gap source
+
+ka9q-radio PR #304 makes radiod advance the RTP timestamp past blocks a lapped
+output filter skipped, and set the marker bit, while the sequence numbers stay
+contiguous. The resequencer already zero-filled such a jump at its true length
+without opening an epoch, but labelled it `NETWORK_LOSS` and claimed about one
+lost packet per packet-length of the jump. It now reports
+`GapSource.RADIOD_SKIP` with `packets_affected` 0. A sequence gap stays
+`NETWORK_LOSS`; a backward jump stays an `rtp_backward` epoch; a jump past the
+fill bound stays a `gap_too_long` epoch.
+
+`discover_channels_native()` and `RadiodControl.poll_channel()` now copy
+`filter_drops` from the status packet onto `ChannelInfo`. Before, only
+`StatusListener` set it, so a freshly discovered channel always read `None`.
+
 ## 3.31.0 (2026-11-30)
 
 ### The stream-break contract

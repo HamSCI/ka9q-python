@@ -732,7 +732,7 @@ measured size of the discontinuity, when known). A fill longer than one
 delivery splits into one share per delivery in `batch_gaps`.
 
 `GapSource` enum: `NETWORK_LOSS`, `RESEQUENCE_TIMEOUT`,
-`RADIOD_BLOCK_DROP`, `EMPTY_PAYLOAD`, `STREAM_START`,
+`RADIOD_BLOCK_DROP`, `RADIOD_SKIP`, `EMPTY_PAYLOAD`, `STREAM_START`,
 `STREAM_INTERRUPTION`. Applications
 may define their own gap kinds separately.
 

@@ -352,6 +352,7 @@ def discover_channels_native(status_address: str, listen_duration: float = 2.0,
                 encoding=status.get('encoding', 0),
                 demod_type=status.get('demod_type'),
                 output_channels=status.get('output_channels'),
+                filter_drops=status.get('filter_drops'),
             )
             
             # Store or update channel info

@@ -139,7 +139,8 @@ def check_long_fill(driver):
     assert sum(sizes) == 12 * N + G
     check_labels(got)
     shares = [(g, q, len(s)) for s, q in got for g in q.batch_gaps]
-    assert all(g.source is GapSource.NETWORK_LOSS for g, _, _ in shares)
+    # Sequence contiguous, RTP jumps: time radiod skipped (RADIOD_SKIP).
+    assert all(g.source is GapSource.RADIOD_SKIP for g, _, _ in shares)
     assert sum(g.duration_samples for g, _, _ in shares) == G
     for g, q, n in shares:              # each share sits inside its delivery
         assert q.batch_start_sample <= g.position_samples

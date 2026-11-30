@@ -6,6 +6,7 @@ This metadata accompanies sample streams delivered to applications.
 
 Gap Types (detected by ka9q-python core):
 - NETWORK_LOSS: RTP packets lost in transit (sequence gap)
+- RADIOD_SKIP: radiod skipped time (RTP jump, contiguous sequence)
 - RESEQUENCE_TIMEOUT: Packet arrived too late to resequence
 - EMPTY_PAYLOAD: RTP packet received with no data
 - STREAM_START: Gap at beginning before first packet
@@ -53,6 +54,19 @@ class GapSource(Enum):
     low bits.  Distinct from NETWORK_LOSS: the packets DID arrive, and
     the samples they carry are synthetic rather than missing."""
     
+    RADIOD_SKIP = "radiod_skip"
+    """radiod skipped time: the RTP timestamp jumped forward while the
+    sequence number stayed contiguous, so no packet was lost.
+
+    Since ka9q-radio PR #304, a channel whose output filter falls two or
+    more ring lengths behind skips whole blocks, advances the RTP
+    timestamp by the skipped frames and sets the marker bit on the next
+    packet (an rx888 input-count jump, PR #267, looks the same).  The
+    resequencer fills the jump with zeros at its true length, as for
+    NETWORK_LOSS, so delivered samples keep equal to elapsed time and no
+    new epoch opens.  packets_affected is 0.  A jump past the fill bound
+    still breaks continuity as STREAM_INTERRUPTION (gap_too_long)."""
+
     EMPTY_PAYLOAD = "empty_payload"
     """RTP packet received but payload was empty/zeros"""
     

@@ -250,6 +250,26 @@ class TestFilterDropsBothDecoders:
         from ka9q.control import decode_status_dict
         assert decode_status_dict(self._pkt(0))["filter_drops"] == 0
 
+    def test_survives_provisional_pilot_tags_ahead_of_it(self):
+        # The fleet radiod (mijahauan/block-skip) sends the provisional
+        # pilot tags (218, 228-240) BEFORE FILTER_DROPS.  ka9q-python does
+        # not know them; skipping them must not lose the drop count.
+        import struct
+        from ka9q.control import decode_status_dict
+        buf = bytearray([0])
+        encode_int(buf, StatusType.OUTPUT_SSRC, 811028291)
+        encode_int(buf, 218, 1)                              # PILOT_ENABLE
+        encode_int64(buf, 240, 7)                            # INPUT_EPOCH
+        encode_int(buf, 239, 0xDEADBEEF)                     # ANCHOR_RTP
+        encode_double(buf, 236, 0.25)                        # PILOT_EDGE_FRAC
+        buf += bytes([228, 32]) + struct.pack(">8f", *range(8))  # PILOT_BATTERY
+        encode_double(buf, StatusType.SECOND_LO_FREQUENCY, 1.0e3)
+        encode_int(buf, StatusType.FILTER_DROPS, 443)
+        encode_eol(buf)
+        pkt = bytes(buf)
+        assert decode_status_dict(pkt)["filter_drops"] == 443
+        assert decode_status_packet(pkt).filter_drops == 443
+
 
 def test_input_power_dbm_none_when_uncalibrated_nan():
     """radiod sends rf_level_cal = NaN when uncalibrated; control.c then shows no dBm."""
