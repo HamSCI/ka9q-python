@@ -434,9 +434,20 @@ class MultiStream:
         re-apply this value rather than the original ``add_channel``
         argument.
 
+        ``ssrc`` may also name a restore the monitor has posted but the
+        receive thread has not applied yet: on_stream_restored fires
+        before the slot moves to its new SSRC, so a client that refreshes
+        the new SSRC from inside that callback still reaches the slot.
+
         No-op if ``ssrc`` is not in this MultiStream.
         """
         slot = self._slots.get(ssrc)
+        if slot is None:
+            slot = next(
+                (s for s in list(self._slots.values())
+                 if s.pending_restore is not None
+                 and s.pending_restore.channel_info.ssrc == ssrc),
+                None)
         if slot is None:
             return
         self._control.set_channel_lifetime(ssrc, lifetime)

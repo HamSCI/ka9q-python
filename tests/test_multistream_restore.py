@@ -152,3 +152,28 @@ def test_quiet_re_ask_fires_restored_when_the_encoding_changed():
     multi._attempt_restore(12345, slot, now=2.0)
     assert [ci.encoding for ci in restored] == [1]
     assert slot.pending_restore is not None
+
+
+def test_set_channel_lifetime_accepts_the_ssrc_of_a_posted_restore():
+    """on_stream_restored fires before the receive thread re-keys the slot;
+    a client that refreshes the new SSRC from inside the callback must
+    reach the slot all the same."""
+    multi, control = _make_multi(ssrc=12345)
+    seen = []
+
+    def on_restored(ci):
+        multi.set_channel_lifetime(ci.ssrc, 9000)
+        seen.append(ci.ssrc)
+
+    multi.add_channel(**ADD_KWARGS, on_stream_restored=on_restored)
+    slot = multi._slots[12345]
+    control.ensure_channel.return_value = ChannelInfo(
+        ssrc=777, preset="usb", sample_rate=12000, frequency=14_074_000.0,
+        snr=0.0, multicast_address="239.1.2.3", port=5004, encoding=4)
+    slot.dropped = True
+    multi._attempt_restore(12345, slot, now=1.0)
+
+    assert seen == [777]
+    assert 777 not in multi._slots              # not re-keyed yet
+    control.set_channel_lifetime.assert_called_with(777, 9000)
+    assert slot.lifetime == 9000
