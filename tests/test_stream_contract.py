@@ -236,11 +236,11 @@ def test_a_channel_that_never_starts_drops_once_over_a_long_silence():
 
 def test_a_quiet_re_ask_still_recreates_a_changed_channel():
     """Silent past the first restore, then radiod returns on a new SSRC:
-    the quiet re-ask posts the recreated restore without another
-    callback."""
+    the quiet re-ask posts the recreated restore, and (R14) fires
+    on_stream_restored again, since the client must learn the new SSRC."""
     result, reasons = _run([Packets(5), Silence(40),
                             RadiodRestart(10, same_ssrc=False), Packets(5)])
-    assert (len(result.dropped), result.restored) == (1, 1), result.dropped
+    assert (len(result.dropped), result.restored) == (1, 2), result.dropped
     assert reasons == ("start", "channel_recreated")
 
 
@@ -265,3 +265,31 @@ def test_two_outages_with_good_packets_between_are_two_outages():
                             Silence(45), Packets(5)])
     assert (len(result.dropped), result.restored) == (2, 2), result.dropped
     assert reasons == ("start",)
+
+
+# ── final review (R14): a quiet re-ask that moves the channel tells the client ──
+
+def test_a_quiet_re_ask_to_a_new_ssrc_fires_restored_again():
+    """Silence, a restore on the old SSRC A, then radiod reaps the channel
+    during the same outage: the quiet re-ask gets SSRC B.  The client
+    learns B only from on_stream_restored, so it fires again (A, then B);
+    the drop still fires once, and the slot runs on B."""
+    captured, ssrcs = [], []
+    result = replay(Scenario("x", (Packets(5), Silence(20),
+                                   ChannelReaped(30), Packets(10)), (), 0),
+                    on_samples=lambda s, q: captured.append(s.copy()),
+                    on_stream_restored=lambda ci: ssrcs.append(ci.ssrc))
+    reasons = check_contract(result, captured, RATE, False)
+    assert len(result.dropped) == 1, result.dropped
+    assert len(ssrcs) == 2 and ssrcs[0] != ssrcs[1], ssrcs
+    assert reasons == ("start", "channel_recreated")
+    # Packets on B reach the slot: the recreated epoch carries data.
+    opened = [i for i, (_, q) in enumerate(result.deliveries)
+              if q.epoch_start][1]
+    assert sum(n for n, _ in result.deliveries[opened:]) >= 9 * RATE
+
+
+def test_a_quiet_re_ask_with_nothing_changed_fires_nothing():
+    """A quiet re-ask that gets the same SSRC and encoding stays quiet."""
+    result, reasons = _run([Packets(5), Silence(45), Packets(5)])
+    assert (len(result.dropped), result.restored) == (1, 1), result.dropped

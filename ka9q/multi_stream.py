@@ -929,21 +929,23 @@ class MultiStream:
         slot.restore_unconfirmed = True
         slot.outputs_at_restore = slot.outputs
         if slot.quiet_drop:
-            # A re-ask within one outage: no callbacks, and a restore only
-            # when radiod moved the channel (the recreated path).
+            # A re-ask within one outage.  Nothing changed: no restore and
+            # no callback.  radiod moved the channel (a new SSRC or a new
+            # granted encoding): post the recreated restore and fire
+            # on_stream_restored again, the one exception to "once per
+            # outage" (ruling R14).  The callback carries news: a client
+            # that refreshes the channel's lifetime learns the new SSRC
+            # only here, and radiod would reap a channel nobody refreshes.
             slot.quiet_drop = False
             changed = (channel_info.ssrc != ssrc
                        or granted != slot.encoding)
-            if changed:
-                slot.pending_restore = _PendingRestore(ssrc, channel_info,
-                                                       granted)
-                self._restore_posted = True
             logger.info(
                 f"MultiStream: {slot.frequency_hz/1e6:.3f} MHz re-asked "
                 f"quietly (SSRC={channel_info.ssrc}, "
                 f"{'changed: restore posted' if changed else 'unchanged'})"
             )
-            return
+            if not changed:
+                return
         # One assignment publishes the restore; then raise the flag.
         slot.pending_restore = _PendingRestore(ssrc, channel_info, granted)
         self._restore_posted = True

@@ -127,3 +127,28 @@ def test_restore_restarts_the_silence_clock(monkeypatch):
     assert len(dropped) == 1, dropped
     assert len(restored) == 1
     assert not multi._slots[12345].dropped
+
+
+def test_quiet_re_ask_fires_restored_when_the_encoding_changed():
+    """R14: a quiet re-ask within one outage fires on_stream_restored when
+    radiod grants a different encoding (and stays silent when nothing
+    changed)."""
+    multi, control = _make_multi(granted_encoding=4)
+    restored = []
+    multi.add_channel(**ADD_KWARGS, on_stream_restored=restored.append)
+    slot = multi._slots[12345]
+    # The outage's first restore has happened; a further drop is quiet.
+    slot.restore_unconfirmed = True
+    multi._handle_drop(12345, slot, "No packets")
+    multi._attempt_restore(12345, slot, now=1.0)
+    assert restored == []                       # nothing changed
+    assert slot.pending_restore is None
+
+    control.ensure_channel.return_value = ChannelInfo(
+        ssrc=12345, preset="usb", sample_rate=12000,
+        frequency=14_074_000.0, snr=0.0, multicast_address="239.1.2.3",
+        port=5004, encoding=1)
+    multi._handle_drop(12345, slot, "No packets")
+    multi._attempt_restore(12345, slot, now=2.0)
+    assert [ci.encoding for ci in restored] == [1]
+    assert slot.pending_restore is not None
