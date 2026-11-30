@@ -533,6 +533,9 @@ ManagedStream(
 
 - `start() -> ChannelInfo` — establish channel and begin streaming.
 - `stop() -> ManagedStreamStats` — halt threads and return aggregate stats.
+- On a restore, `ManagedStream` builds a new `RadiodStream`. Its first
+  delivery opens the next epoch with reason `channel_recreated`; its
+  totals and `batch_start_sample` start again from 0.
 - `state -> StreamState` / `channel -> ChannelInfo` / `is_healthy -> bool`.
 - `get_stats() -> ManagedStreamStats` / `get_quality() -> StreamQuality`.
 - Supports the `with` protocol (`__enter__`/`__exit__`).
@@ -560,12 +563,16 @@ channels to avoid the N-socket per-packet-copy cost.
 MultiStream(
     control,
     drop_timeout_sec=15.0,
-    restore_interval_sec=5.0,
+    restore_interval_sec=5.0,    # unused; kept for compatibility
     deliver_interval_packets=10,
     samples_per_packet=320,
     resequence_buffer_size=64,
 )
 ```
+
+`restore_interval_sec` does nothing; `MultiStream` keeps it so existing
+callers still construct. The health monitor tries to restore a dropped
+channel at each health check, about once a second.
 
 - `add_channel(frequency_hz, preset="usb", sample_rate=12000, encoding=0, agc_enable=0, gain=0.0, on_samples=None, on_stream_dropped=None, on_stream_restored=None) -> ChannelInfo`
   — provisions one channel (via `ensure_channel()`) and registers
@@ -574,6 +581,10 @@ MultiStream(
   already-added channels.
 - `start()` — bind the shared socket, launch receive + health threads.
 - `stop()` — stop threads, flush per-channel resequencers, close socket.
+  The final flush runs `on_samples` once more, on the caller's thread.
+- `set_channel_lifetime(ssrc, lifetime)` — refresh a channel's LIFETIME.
+  It also accepts the new SSRC of a restore not yet applied, so a client
+  may call it from inside `on_stream_restored`.
 
 ```python
 multi = MultiStream(control)

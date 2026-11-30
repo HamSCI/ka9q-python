@@ -24,24 +24,47 @@ The full text, with the four rules a client follows, is in
   rate, and reports every inserted zero in `batch_gaps`. A fill longer than
   one delivery splits into one share per delivery.
 - `MultiStream` fires `on_stream_dropped` once per outage and
-  `on_stream_restored` when `ensure_channel` succeeds. A channel that never
-  sends a first packet drops once.
-- `on_samples` runs only on the receive thread.
+  `on_stream_restored` when `ensure_channel` succeeds. One exception: when
+  a quiet re-ask within the same outage gets a new SSRC or a new granted
+  encoding, `on_stream_restored` fires again, since the client must learn
+  the new SSRC. A channel that never sends a first packet drops once.
+- Epoch numbers keep rising across a restore, in `MultiStream` and
+  `ManagedStream` alike. Only a new `start()` begins again at epoch 1.
+- `on_samples` runs on the receive thread, plus once on the caller's thread
+  for the final flush in `stop()`.
 
 **What changed for a client**
 
 - Deliveries never exceed one second. A long fill used to arrive as one
   large array.
-- A fill over 60 s, or one the host clock contradicts, now opens an epoch
-  (`gap_too_long`, `implausible_gap`) instead of filling. Clients that
+- A fill over 60 s, or one the host clock contradicts by more than the
+  larger of 1 s and 25 % of the gap, now opens an epoch (`gap_too_long`,
+  `implausible_gap`) instead of filling. Clients that
   assumed a continuous stream must start new state at `epoch_start`.
 - A restore keeps the line when radiod's clock survived (same SSRC and
   encoding): the outage stays inside one epoch at its true length. A new
   SSRC or encoding opens `channel_recreated`. The receive thread applies a
   restore within about a second of `ensure_channel` succeeding.
 - Lifecycle callbacks fire once per outage. Quiet re-asks of radiod during
-  the same outage no longer fire them again; the outage ends when the
-  monitor sees the channel healthy.
+  the same outage no longer fire them again, unless radiod moved the
+  channel (see above); the outage ends when the monitor sees the channel
+  healthy.
+- `on_stream_restored` now fires on the monitor thread before the receive
+  thread applies the restore, which follows within about a second. Inside
+  the callback the slot still sits under its old SSRC.
+  `MultiStream.set_channel_lifetime` accepts the new SSRC from inside the
+  callback all the same.
+- After the callback, the receive thread delivers what the old line still
+  held before the outage. 3.30 discarded that tail.
+- A restore no longer resets the quality block: totals and the
+  epoch count carry over in `MultiStream`.
+- `ManagedStream` builds a new `RadiodStream` on each restore. Its first
+  delivery now opens the next epoch with reason `channel_recreated`, where
+  3.30 started again at epoch 1. Its totals and `batch_start_sample` still
+  start again from 0.
+- `RadiodStream.total_samples_expected` now counts the samples delivered,
+  fills included, as `MultiStream` does. It used to count packets received
+  times samples per packet.
 - Kernel receive timestamps (`SO_TIMESTAMPNS`) judge whether a long gap is
   plausible. They never label a sample.
 - `PacketResequencer.process_packet` and `flush` keep a fill byte budget
@@ -49,6 +72,23 @@ The full text, with the four rules a client follows, is in
   `flush_pieces`, which return a `ZeroRun` count for a fill and have no
   byte cap. `RTPPacket` gains `arrival`.
 - `raw_payloads=True` stays outside the contract.
+
+**Robustness on untrusted input**
+
+- An unexpected exception from one datagram no longer ends `MultiStream`'s
+  receive thread, which serves every channel. Both streams log such an
+  exception with the SSRC, once per exception type per minute, and carry
+  on.
+- `MultiStream` remembers at most 1024 unknown SSRCs (the most recent), so
+  a sender that forges a new SSRC per packet cannot grow memory without
+  bound.
+- The delivery assembler holds at most 1024 gap events for its next
+  delivery. A stream of nothing but empty payloads used to queue one event
+  per packet with no limit. Past the cap it drops the oldest events that
+  carry no zeros, counts them and warns.
+- `first_rtp_timestamp` now names the first delivered sample. Both streams
+  took it from the first packet's header, even when that packet's payload
+  was empty or unparseable and delivered nothing.
 
 ### Added
 

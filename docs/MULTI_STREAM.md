@@ -57,7 +57,7 @@ control = RadiodControl("bee3-status.local")
 multi = MultiStream(
     control=control,
     drop_timeout_sec=15.0,          # silence → declare channel dropped
-    restore_interval_sec=5.0,       # retry cadence for dropped channels
+    restore_interval_sec=5.0,       # unused; restores run at each health check
     deliver_interval_packets=10,    # batch size for on_samples
     samples_per_packet=320,
     resequence_buffer_size=64,
@@ -134,8 +134,10 @@ The health monitor drops a channel that goes silent, stops producing
 output, never sends a first packet, or shows a sustained gap storm. It
 fires `on_stream_dropped(reason)` once per outage, then calls
 `ensure_channel` on each health check until radiod answers. On success it
-fires `on_stream_restored(channel_info)`. The receive thread applies the
-restore within about a second. When radiod's clock survived (same SSRC and
+fires `on_stream_restored(channel_info)`. If radiod moves the channel
+during the same outage (a new SSRC or encoding on a quiet re-ask),
+`on_stream_restored` fires again with the new `channel_info`. The receive
+thread applies the restore within about a second. When radiod's clock survived (same SSRC and
 encoding), the stream keeps its line, and an outage under 60 s stays one
 epoch at its true length. A new SSRC or encoding opens an epoch with reason
 `channel_recreated`. See [STREAM_CONTRACT.md](STREAM_CONTRACT.md#restore-semantics-multistream).
@@ -251,12 +253,13 @@ roughly every `drop_timeout_sec / 4` seconds and:
 1. Marks any slot silent longer than `drop_timeout_sec` as `dropped`
    and fires `on_stream_dropped(reason)`.
 2. For already-dropped slots, calls
-   `control.ensure_channel(...)`. On success, swaps in a fresh
-   `PacketResequencer` and `StreamQuality`, updates the slot's
-   `channel_info`, and fires `on_stream_restored(channel_info)`.
+   `control.ensure_channel(...)`. On success, posts the restore to the
+   slot and fires `on_stream_restored(channel_info)`. The receive thread
+   applies it: the slot keeps its `StreamQuality`, and gets a fresh
+   `PacketResequencer` only when the SSRC or encoding changed.
 3. If `ensure_channel()` re-allocates a different SSRC (rare — only
-   if channel parameters changed), the slot is re-keyed to the new
-   SSRC.
+   if channel parameters changed), the receive thread re-keys the slot
+   to the new SSRC.
 
 The health thread idles for 10 seconds after `start()` to let packets
 start flowing before arming the drop detector.

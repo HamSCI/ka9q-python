@@ -2,7 +2,7 @@
 
 > **Audience:** contributor
 > **Status:** current
-> **Verified against:** ka9q-python e71b9ba on 2026-11-29 — code
+> **Verified against:** ka9q-python 3.31.0 (branch contract-3.31) on 2026-11-30 — code
 > **Canonical for:** what a sample consumer may rely on when a stream breaks
 
 A stream breaks when packets are lost, radiod restarts, radiod reaps a
@@ -23,7 +23,7 @@ sample of a delivery sits one sample after the last sample of the one before.
 **Opening an epoch.** When continuity breaks, the next delivery has
 `epoch_start = True` and `epoch` one higher. `epoch_reason` says why. The
 first delivery of a stream opens epoch 1 with reason `start`. Epoch numbers keep
-rising across a restore; they never reset.
+rising across a restore. Only a new `start()` begins again at epoch 1.
 
 ### The epoch fields
 
@@ -44,8 +44,8 @@ rising across a restore; they never reset.
 | `EPOCH_SEQUENCE_RESTART` | `sequence_restart` | The RTP sequence number restarted far behind the old one, as when radiod re-creates a channel from its template. The RTP timestamp restarts with it, so the library does not fill. |
 | `EPOCH_RTP_BACKWARD` | `rtp_backward` | The RTP timestamp moved backward while the sequence continued. The RTP clock changed. |
 | `EPOCH_GAP_TOO_LONG` | `gap_too_long` | The RTP timestamp jumped forward by more than the 60 s fill limit (or, on the legacy `process_packet` path, past the byte budget). `measured_samples` holds the jump. |
-| `EPOCH_IMPLAUSIBLE_GAP` | `implausible_gap` | A forward jump over 2 s disagrees with the time that passed on the host by more than 1 s or 25 %. The RTP clock moved; packets did not go missing. `measured_samples` stays `None`, since the library does not trust the RTP length. |
-| `EPOCH_CHANNEL_RECREATED` | `channel_recreated` | `MultiStream` restored a channel on a new SSRC, or with a different granted encoding, so the old RTP line does not carry over. |
+| `EPOCH_IMPLAUSIBLE_GAP` | `implausible_gap` | A forward jump over 2 s disagrees with the time that passed on the host by more than the larger of 1 s and 25 % of the gap. The RTP clock moved; packets did not go missing. `measured_samples` stays `None`, since the library does not trust the RTP length. |
+| `EPOCH_CHANNEL_RECREATED` | `channel_recreated` | `MultiStream` restored a channel on a new SSRC, or with a different granted encoding, so the old RTP line does not carry over. `ManagedStream` opens it on every restore, since it replaces its stream. |
 
 ### Fills and delivery size
 
@@ -55,7 +55,7 @@ rising across a restore; they never reset.
   an epoch instead.
 - **No delivery over 1 s.** One call to `on_samples` never holds more than one
   second of samples (`ka9q._delivery.MAX_DELIVERY_SECONDS`). A 30 s fill
-  arrives as 30 deliveries.
+  arrives as about 30 deliveries of at most 1 s each.
 - **Gap shares in `batch_gaps`.** A fill that spans several deliveries splits
   into one `GapEvent` share per delivery. Each share names the zeros in that
   delivery, with `position_samples` counted from the stream start and
@@ -81,23 +81,43 @@ health check (about once a second) until radiod answers.
   fresh resequencer. Epoch numbers and totals continue.
 - **Callbacks fire once per outage.** `on_stream_dropped(reason)` fires when
   the library first drops the channel. `on_stream_restored(channel_info)`
-  fires when `ensure_channel` succeeds. If no packet follows, the monitor
-  asks radiod again quietly, with no further callbacks, until it sees the
-  channel healthy: packets and output within `drop_timeout_sec`, and output
-  since the restore. That ends the outage. A later silence starts a new one
-  with a new pair of callbacks.
+  fires when `ensure_channel` succeeds. If the channel stays unhealthy, the
+  monitor asks radiod again quietly, with no further callbacks, until it sees
+  the channel healthy: packets and output within `drop_timeout_sec`, and
+  output since the restore. That ends the outage. A later silence starts a
+  new one with a new pair of callbacks.
+- **One exception: a quiet re-ask that moves the channel.** When radiod
+  answers a quiet re-ask with a new SSRC or a new granted encoding,
+  `on_stream_restored` fires again with the new `channel_info`. The callback
+  then carries news. A client that keeps the channel alive with
+  `set_channel_lifetime` learns the new SSRC only here; without it, the
+  client would refresh the old SSRC and radiod would reap the new channel.
+  `on_stream_dropped` still fires once.
 - **`on_stream_restored` fires on `ensure_channel` success, not on the first
-  packet.** The monitor thread fires it. The receive thread then applies the
-  swap (a new SSRC, a new resequencer) within about a second. It first
-  delivers what the old line still holds, then swaps.
+  packet.** The monitor thread fires it, before the receive thread applies
+  the restore. Inside the callback the slot still sits under its old SSRC;
+  `MultiStream.set_channel_lifetime` accepts the new SSRC all the same. The
+  receive thread applies the swap (a new SSRC, a new resequencer) within
+  about a second. It first delivers what the old line still holds, then
+  swaps.
 - **A channel that never starts counts as a drop.** If no first packet
   arrives within `drop_timeout_sec` of `start()`, the library drops the
   channel once and then tries to restore it.
 
+### Restore semantics (`ManagedStream`)
+
+`ManagedStream` drops its stream after `drop_timeout_sec` without a
+delivery. On a restore it builds a new `RadiodStream`. The new stream
+continues the epoch count, and its first delivery opens the next epoch with
+reason `channel_recreated`. Its totals (`total_samples_delivered` and the
+rest) and `batch_start_sample` start again from 0. `ManagedStream` fires
+`on_stream_dropped` and `on_stream_restored` once per drop.
+
 ### Threads
 
-`on_samples` runs on the receive thread only. In `MultiStream` that one thread
-serves every channel, so a callback that blocks stalls every stream and lets
+`on_samples` runs on the receive thread, plus once on the caller's thread
+for the final flush in `stop()`. In `MultiStream` that one thread serves
+every channel, so a callback that blocks stalls every stream and lets
 the kernel socket buffer overflow. Hand the work to a queue and return.
 `on_stream_dropped` and `on_stream_restored` run on the monitor thread.
 
