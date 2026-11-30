@@ -40,6 +40,7 @@ from .types import DemodType
 
 from ._delivery import DeliveryAssembler
 from ._multicast import join_multicast_all_interfaces
+from ._ratelog import ErrorRateLimiter
 from ._rxstamp import enable_rx_timestamps, recv_stamped
 from .discovery import ChannelInfo
 from .rtp_recorder import RTPHeader, parse_rtp_header, rtp_to_utc
@@ -383,6 +384,7 @@ class RadiodStream:
         self._reconnect_backoff = 1.0  # Initial backoff in seconds
         self._max_reconnect_backoff = 60.0  # Max backoff
         self._consecutive_errors = 0
+        self._error_limiter = ErrorRateLimiter()
         
         # Detect payload format from the channel's PARAMETERS, not its label.
         # IQ mode: complex64 (interleaved float32 I/Q)
@@ -636,8 +638,16 @@ class RadiodStream:
                 )
                 
             except Exception as e:
+                # One bad datagram must not end the stream; log each
+                # exception type at most once a minute.
                 if self._running:
-                    logger.error(f"Receive error: {e}", exc_info=True)
+                    suppressed = self._error_limiter.check(e)
+                    if suppressed is not None:
+                        logger.error(
+                            "Receive error (SSRC %s): %s: %s; continuing "
+                            "(%d more of this type suppressed in the last "
+                            "minute)", self.channel.ssrc,
+                            type(e).__name__, e, suppressed, exc_info=e)
         
         # Cleanup on exit
         if self._socket:

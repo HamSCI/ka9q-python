@@ -39,3 +39,77 @@ def test_stop_flushes_under_the_slot_lock():
     m._running = True
     m.stop()
     assert owned and all(owned), owned
+
+
+class _FakeSocket:
+    """Hands out `packets`, then stops the stream and times out."""
+
+    def __init__(self, packets, stop):
+        self.packets = list(packets)
+        self.stop = stop
+
+    def recvfrom(self, _n):
+        if not self.packets:
+            self.stop()
+            raise socket.timeout()
+        return self.packets.pop(0), ("239.1.2.3", 5004)
+
+    def close(self):
+        pass
+
+
+def _packets(n):
+    return [_rtp(k, T0 + k * N, _vals(k, T0 + k * N)) for k in range(n)]
+
+
+def test_multistream_receive_loop_survives_an_unexpected_exception(caplog):
+    """One bad datagram must not end the receive thread for every channel;
+    the error is logged once per exception type per minute."""
+    caplog.set_level(logging.ERROR, logger="ka9q.multi_stream")
+    m, slot = _multi(None)
+    calls = []
+
+    def boom(*_a, **_k):
+        calls.append(1)
+        raise ValueError("forged datagram")
+
+    m._handle_slot_packet = boom
+    m._running = True
+    m._rx_stamped = False
+    m._socket = _FakeSocket(_packets(5), lambda: setattr(m, "_running", False))
+    m._receive_loop()
+    assert len(calls) == 5
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1, [r.getMessage() for r in errors]
+    assert "ValueError" in errors[0].getMessage()
+    assert "SSRC 7" in errors[0].getMessage()
+
+
+def test_radiodstream_receive_errors_are_rate_limited(caplog):
+    caplog.set_level(logging.ERROR, logger="ka9q.stream")
+    rs = RadiodStream(_channel(), samples_per_packet=N)
+    calls = []
+
+    def boom(*_a, **_k):
+        calls.append(1)
+        raise ValueError("forged datagram")
+
+    rs._process_packet = boom
+    rs._running = True
+    rs._rx_stamped = False
+    rs._socket = _FakeSocket(_packets(5),
+                             lambda: setattr(rs, "_running", False))
+    rs._receive_loop()
+    assert len(calls) == 5
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1, [r.getMessage() for r in errors]
+
+
+def test_error_rate_limiter_counts_what_it_suppressed():
+    from ka9q._ratelog import ErrorRateLimiter
+    lim = ErrorRateLimiter(interval=60.0)
+    assert lim.check(ValueError(), now=0.0) == 0
+    assert lim.check(ValueError(), now=1.0) is None
+    assert lim.check(KeyError(), now=2.0) == 0          # its own type
+    assert lim.check(ValueError(), now=59.0) is None
+    assert lim.check(ValueError(), now=60.0) == 2

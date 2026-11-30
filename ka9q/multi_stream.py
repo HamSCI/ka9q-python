@@ -52,6 +52,7 @@ from typing import Callable, Dict, List, Optional, Set
 import numpy as np
 
 from ._delivery import DeliveryAssembler
+from ._ratelog import ErrorRateLimiter
 from ._rxstamp import enable_rx_timestamps, recv_stamped
 from .discovery import ChannelInfo
 from .resequencer import PacketResequencer, RTPPacket
@@ -215,6 +216,7 @@ class MultiStream:
         self._receive_thread: Optional[threading.Thread] = None
         self._monitor_thread: Optional[threading.Thread] = None
         self._unknown_ssrcs: Set[int] = set()
+        self._error_limiter = ErrorRateLimiter()
         # Set by the monitor after it posts a restore to a slot; the
         # receive thread applies every posted restore when it sees it.
         self._restore_posted = False
@@ -586,7 +588,26 @@ class MultiStream:
                 if self._running:
                     logger.error("MultiStream socket error", exc_info=True)
                 break
-            self._handle_datagram(data, arrival=arrival)
+            try:
+                self._handle_datagram(data, arrival=arrival)
+            except Exception as exc:
+                # One bad datagram must not end the thread that serves
+                # every channel.
+                self._log_datagram_error(data, exc)
+
+    def _log_datagram_error(self, data: bytes, exc: Exception) -> None:
+        """Log an unexpected exception from one datagram's handling, at
+        most once per exception type per minute."""
+        suppressed = self._error_limiter.check(exc)
+        if suppressed is None:
+            return
+        ssrc = (struct.unpack_from("!I", data, 8)[0]
+                if len(data) >= 12 else None)
+        logger.error(
+            "MultiStream: handling a datagram (SSRC %s) raised %s: %s; "
+            "continuing (%d more of this type suppressed in the last "
+            "minute)", ssrc, type(exc).__name__, exc, suppressed,
+            exc_info=exc)
 
     def _handle_datagram(self, data: bytes, now: Optional[float] = None,
                          arrival: Optional[float] = None) -> None:
