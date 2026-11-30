@@ -113,3 +113,17 @@ def test_error_rate_limiter_counts_what_it_suppressed():
     assert lim.check(KeyError(), now=2.0) == 0          # its own type
     assert lim.check(ValueError(), now=59.0) is None
     assert lim.check(ValueError(), now=60.0) == 2
+
+
+def test_unknown_ssrcs_stay_bounded_and_log_once_each(caplog):
+    caplog.set_level(logging.DEBUG, logger="ka9q.multi_stream")
+    m, slot = _multi(None)
+    for ssrc in range(100_000, 100_000 + 5000):
+        m._handle_datagram(_rtp(0, T0, _vals(0, T0), ssrc=ssrc), now=1.0,
+                           arrival=1.0)
+    assert len(m._unknown_ssrcs) <= 1024
+    caplog.clear()
+    last = 100_000 + 4999                 # still in the set
+    m._handle_datagram(_rtp(1, T0, _vals(1, T0), ssrc=last), now=1.0,
+                       arrival=1.0)
+    assert not [r for r in caplog.records if "unknown SSRC" in r.getMessage()]

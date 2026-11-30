@@ -45,9 +45,10 @@ import struct
 import sys
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional
 
 import numpy as np
 
@@ -177,6 +178,9 @@ class MultiStream:
     restores channels via ensure_channel().
     """
 
+    #: How many unknown SSRCs MultiStream remembers (to log each once).
+    MAX_UNKNOWN_SSRCS = 1024
+
     def __init__(
         self,
         control,
@@ -215,7 +219,10 @@ class MultiStream:
         self._running = False
         self._receive_thread: Optional[threading.Thread] = None
         self._monitor_thread: Optional[threading.Thread] = None
-        self._unknown_ssrcs: Set[int] = set()
+        # SSRCs seen on the group that no slot owns, logged once each.
+        # Bounded (most recent MAX_UNKNOWN_SSRCS): a sender that forges a
+        # new SSRC per packet must not grow it without limit.
+        self._unknown_ssrcs: "OrderedDict[int, None]" = OrderedDict()
         self._error_limiter = ErrorRateLimiter()
         # Set by the monitor after it posts a restore to a slot; the
         # receive thread applies every posted restore when it sees it.
@@ -629,8 +636,13 @@ class MultiStream:
         ssrc = struct.unpack_from("!I", data, 8)[0]
         slot = self._slots.get(ssrc)
         if slot is None:
-            if ssrc not in self._unknown_ssrcs:
-                self._unknown_ssrcs.add(ssrc)
+            unknown = self._unknown_ssrcs
+            if ssrc in unknown:
+                unknown.move_to_end(ssrc)
+            else:
+                unknown[ssrc] = None
+                if len(unknown) > self.MAX_UNKNOWN_SSRCS:
+                    unknown.popitem(last=False)
                 logger.debug(f"MultiStream: unknown SSRC {ssrc}")
             return
 
