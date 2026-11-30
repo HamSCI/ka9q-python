@@ -459,21 +459,27 @@ class MultiStream:
         # A restore posted but never applied (receive thread gone).
         self._apply_pending_restores()
 
-        # Flush all resequencers
-        for ssrc, slot in self._slots.items():
+        # Flush all resequencers.  This final flush runs on_samples once
+        # more, on the caller's thread; it holds the slot's lock, as the
+        # receive thread does for every delivery, in case that thread
+        # outlived its join timeout.
+        for ssrc, slot in list(self._slots.items()):
             try:
-                # flush_pieces() stops before a STREAM_INTERRUPTION; each
-                # further call returns the next chunk, routed like live
-                # output.
-                for _ in range(len(slot.resequencer.buffer) + 1):
-                    pieces, final_gaps = slot.resequencer.flush_pieces()
-                    self._route_output(slot, pieces, final_gaps)
-                    if not slot.resequencer.pending:
-                        break
-                # Deliver the pending batch even when flush added nothing.
-                self._deliver(slot)
+                with slot.lock:
+                    # flush_pieces() stops before a STREAM_INTERRUPTION;
+                    # each further call returns the next chunk, routed
+                    # like live output.
+                    for _ in range(len(slot.resequencer.buffer) + 1):
+                        pieces, final_gaps = slot.resequencer.flush_pieces()
+                        self._route_output(slot, pieces, final_gaps)
+                        if not slot.resequencer.pending:
+                            break
+                    # Deliver the pending batch even when flush added
+                    # nothing.
+                    self._deliver(slot)
             except Exception:
-                pass
+                logger.exception("MultiStream: final flush failed for "
+                                 "SSRC %d", ssrc)
 
         if self._socket:
             try:
