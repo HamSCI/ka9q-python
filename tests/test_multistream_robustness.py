@@ -127,3 +127,25 @@ def test_unknown_ssrcs_stay_bounded_and_log_once_each(caplog):
     m._handle_datagram(_rtp(1, T0, _vals(1, T0), ssrc=last), now=1.0,
                        arrival=1.0)
     assert not [r for r in caplog.records if "unknown SSRC" in r.getMessage()]
+
+
+def test_pending_gap_events_stay_bounded_under_empty_payloads(caplog):
+    """RadiodStream turns each empty payload into a gap event that waits
+    for the next delivery; a stream of nothing but empty payloads must not
+    queue them without limit."""
+    caplog.set_level(logging.WARNING, logger="ka9q._delivery")
+    got = []
+    rs = RadiodStream(_channel(), on_samples=lambda s, q: got.append(q),
+                      samples_per_packet=N, deliver_interval_packets=1)
+    for k in range(5000):
+        rs._process_packet(_rtp(k, T0 + k * N, []), arrival=100.0)
+    assert len(rs._assembler._gaps) <= 1024
+    assert [r for r in caplog.records if "gap events" in r.getMessage()]
+    # Real samples still deliver, carrying what was kept.
+    for k in range(5000, 5004):
+        rs._process_packet(_rtp(k, T0 + k * N, _vals(k, T0 + k * N)),
+                           arrival=100.0 + (k - 5000) * N / RATE)
+    rs._running = True
+    rs.stop()
+    assert got and len(got[-1].batch_gaps) <= 1024
+    assert rs._assembler.gap_events_dropped == 5000 - 1024

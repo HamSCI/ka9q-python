@@ -29,6 +29,11 @@ logger = logging.getLogger(__name__)
 
 MAX_DELIVERY_SECONDS = 1.0
 
+#: Gap events an assembler holds for its next delivery, at most.  A stream
+#: of nothing but empty payloads yields an event per packet and no
+#: delivery; past this the oldest events that carry no zeros get dropped.
+MAX_PENDING_GAP_EVENTS = 1024
+
 _RTP_MASK = 0xFFFFFFFF
 
 Emit = Callable[[np.ndarray, StreamQuality], None]
@@ -86,6 +91,10 @@ class DeliveryAssembler:
         # Set by new_epoch(): the next add() with samples re-bases
         # quality.first_rtp_timestamp from its chunk label.
         self._rebase_anchor = False
+        # Gap events dropped past MAX_PENDING_GAP_EVENTS: in all, and since
+        # the last warning.
+        self.gap_events_dropped = 0
+        self._dropped_unreported = 0
 
     # ── public ──
 
@@ -129,6 +138,8 @@ class DeliveryAssembler:
                         pos, base, base)
                 pos = base
             self._gaps.append(_PendingGap(g, pos))
+        if len(self._gaps) > MAX_PENDING_GAP_EVENTS:
+            self._trim_gaps()
 
         if not n_new:
             return
@@ -195,6 +206,34 @@ class DeliveryAssembler:
         self._pos_offset = self._samples_in
 
     # ── internals ──
+
+    def _trim_gaps(self) -> None:
+        """Drop the oldest pending events that carry no zeros until at most
+        MAX_PENDING_GAP_EVENTS remain.  An event that carries zeros stays:
+        every inserted zero must be reported, and such events are bounded
+        by the samples buffered with them."""
+        excess = len(self._gaps) - MAX_PENDING_GAP_EVENTS
+        keep = []
+        for pg in self._gaps:
+            if excess > 0 and not pg.splits:
+                excess -= 1
+                self.gap_events_dropped += 1
+                self._dropped_unreported += 1
+                continue
+            keep.append(pg)
+        self._gaps = keep
+        if self._dropped_unreported == self.gap_events_dropped \
+                or self._dropped_unreported >= MAX_PENDING_GAP_EVENTS:
+            self._report_dropped()
+
+    def _report_dropped(self) -> None:
+        if self._dropped_unreported:
+            logger.warning(
+                "DeliveryAssembler: dropped %d gap events that carried no "
+                "zeros (more than %d waited for a delivery); %d in all",
+                self._dropped_unreported, MAX_PENDING_GAP_EVENTS,
+                self.gap_events_dropped)
+            self._dropped_unreported = 0
 
     def _deliver_all(self, quality: StreamQuality, emit: Emit) -> None:
         while self._buffered:
@@ -267,6 +306,7 @@ class DeliveryAssembler:
         return shares, new_events
 
     def _deliver(self, n: int, quality: StreamQuality, emit: Emit) -> None:
+        self._report_dropped()
         start = quality.total_samples_delivered
         samples = self._take(n)
         shares, new_events = self._shares(start, start + n)
