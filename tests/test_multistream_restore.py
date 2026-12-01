@@ -177,3 +177,49 @@ def test_set_channel_lifetime_accepts_the_ssrc_of_a_posted_restore():
     assert 777 not in multi._slots              # not re-keyed yet
     control.set_channel_lifetime.assert_called_with(777, 9000)
     assert slot.lifetime == 9000
+
+
+def test_a_restore_racing_a_radiod_restart_keeps_the_receive_thread_alive(caplog):
+    """B2 2026-12-01 (ka9q-python 3.30.0): radiod@ac0g-b1-a restarted, so its
+    channels' RTP sequences began again at 0.  The monitor thread restored
+    the dropped channel and swapped in a fresh resequencer while the receive
+    thread still held packets of the restarted sequence in the old one.  The
+    receive thread then read last_chunk_rtp_start from the fresh resequencer
+    (None), raised TypeError and died; every HFDL band of AC0G/B1A got no
+    packets until the client restarted, while the monitor "restored" it every
+    2.5 s.  Now the monitor only posts a restore and the receive thread
+    applies it between datagrams, so the resequencer that took a packet is
+    the one whose label it reads.
+    """
+    import logging
+    import struct
+    import numpy as np
+
+    caplog.set_level(logging.ERROR)
+    multi, _ = _make_multi()
+    got = []
+    multi.add_channel(**ADD_KWARGS, on_samples=lambda s, q: got.append(len(s)))
+    slot = multi._slots[12345]
+    n = 120                                   # 10 ms at 12 kHz
+
+    def rtp(seq, ts):
+        hdr = struct.pack("!BBHII", 0x80, 0, seq & 0xFFFF, ts & 0xFFFFFFFF, 12345)
+        return hdr + (np.arange(n, dtype="<f4") + 1.0).tobytes()
+
+    for k in range(40):                       # the old radiod's stream
+        multi._handle_datagram(rtp(7257 + k, 5_000_000 + k * n),
+                               now=1000.0 + k * 0.01, arrival=50.0 + k * 0.01)
+    before = sum(got)
+    old = slot.resequencer
+
+    multi._attempt_restore(12345, slot, now=1001.0)   # the monitor thread's part
+    assert slot.resequencer is old            # posted, not swapped under the receive thread
+
+    for k in range(60):                       # the new radiod: sequence from 0
+        multi._handle_datagram(rtp(k, 123_456 + k * n),
+                               now=1001.0 + k * 0.01, arrival=51.0 + k * 0.01)
+
+    errors = [r.getMessage() for r in caplog.records
+              if r.levelno >= logging.ERROR and "continuity" not in r.getMessage()]
+    assert errors == []
+    assert sum(got) - before >= 40 * n        # the new sequence reaches the client
