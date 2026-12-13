@@ -571,8 +571,8 @@ def decode_status_packet(buffer: bytes) -> Optional[ChannelStatus]:
         elif t == StatusType.PILOT_FILTER_DELAY:
             st.pilot_filter_delay = decode_double(data, optlen)
         elif t == StatusType.PILOT_BATTERY:
-            n = optlen // 4
-            st.pilot_battery = list(struct.unpack_from(">" + "f" * n, data)) if n else []
+            nf = optlen // 4   # not n: n bounds the TLV loop
+            st.pilot_battery = list(struct.unpack_from(">" + "f" * nf, data)) if nf else []
 
         # ---- Demod class / preset ----
         elif t == StatusType.DEMOD_TYPE:
