@@ -113,10 +113,12 @@ def get_git_commit(repo_path: Path) -> str:
 
 
 # The repository sigmond actually clones, from etc/catalog.toml:
-#     [client.ka9q-radio]  repo = "https://github.com/ka9q/ka9q-radio"
+#     [client.ka9q-radio]  repo = "https://github.com/HamSCI/ka9q-radio"
+# Since v3.97 (Michael, 2026-12-13) that is the HamSCI fork's fleet build:
+# Phil's main plus the PRs still waiting on him (hamsci/FLEET.md there).
 # The pin has to be reachable from THAT repository, whatever a local
-# checkout happens to call its remotes.
-UPSTREAM_URL_FRAGMENT = "ka9q/ka9q-radio"
+# checkout happens to call its remotes.  GitHub owner names ignore case.
+UPSTREAM_URL_FRAGMENT = "hamsci/ka9q-radio"
 
 
 def find_upstream_remote(repo_path: Path) -> Optional[str]:
@@ -141,7 +143,7 @@ def find_upstream_remote(repo_path: Path) -> Optional[str]:
         return None
     for line in r.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and UPSTREAM_URL_FRAGMENT in parts[1]:
+        if len(parts) >= 2 and UPSTREAM_URL_FRAGMENT in parts[1].lower():
             return parts[0]
     return None
 

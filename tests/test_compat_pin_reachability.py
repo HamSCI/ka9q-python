@@ -92,3 +92,19 @@ def test_the_importable_constant_and_the_text_file_agree():
     assert KA9Q_RADIO_COMMIT == text, (
         "ka9q/compat.py and ka9q_radio_compat disagree — sync_types.py "
         "--apply writes both; hand-edits must too")
+
+
+def test_the_pin_home_is_the_repo_sigmond_clones(tmp_path):
+    """v3.97 (Michael, 2026-12-13): sigmond builds radiod from the HamSCI
+    fork's fleet build, so the pin must be reachable from HamSCI/ka9q-radio.
+    A checkout carrying both remotes must answer with the fork's, never
+    Phil's: a pin on ka9q/main alone would pass and build without the
+    pilot, dechirp and loss fixes."""
+    from scripts.sync_types import find_upstream_remote
+    r = tmp_path / "r"
+    r.mkdir()
+    _git("init", "-q", "-b", "main", cwd=r)
+    _git("remote", "add", "ka9q", "https://github.com/ka9q/ka9q-radio", cwd=r)
+    _git("remote", "add", "hamsci", "git@github.com:HamSCI/ka9q-radio.git", cwd=r)
+
+    assert find_upstream_remote(r) == "hamsci"

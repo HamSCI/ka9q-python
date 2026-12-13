@@ -370,5 +370,5 @@ class TestNewFeature:
 ## References
 
 - Main implementation: `TUNE_IMPLEMENTATION.md`
-- ka9q-radio source: https://github.com/ka9q/ka9q-radio
+- ka9q-radio source: https://github.com/HamSCI/ka9q-radio (the fleet build: Phil's main plus the pending PRs; upstream https://github.com/ka9q/ka9q-radio)
 - Protocol documentation: ka9q-radio/status.h
