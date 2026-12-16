@@ -25,7 +25,8 @@ from typing import Any, Optional
 from .control import RadiodControl
 from .discovery import discover_channels
 from .status import ChannelStatus
-from .types import DemodType, Encoding, WindowType
+from .encoding import parse_encoding
+from .types import DemodType, WindowType
 
 
 # ---------------------------------------------------------------------------
@@ -137,10 +138,7 @@ def _coerce_bool(v: str) -> bool:
 
 
 def _coerce_encoding(v: str) -> int:
-    try:
-        return int(v)
-    except ValueError:
-        return getattr(Encoding, v.upper())
+    return parse_encoding(int(v) if v.isdigit() else v)
 
 
 def _coerce_demod(v: str) -> int:

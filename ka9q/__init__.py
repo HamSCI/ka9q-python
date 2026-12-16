@@ -76,6 +76,7 @@ from .discovery import (
     ChannelInfo
 )
 from .types import StatusType, Encoding, DemodType, WindowType
+from .encoding import parse_encoding
 from .status import (
     FrontendStatus,
     ChannelStatus,
@@ -144,6 +145,7 @@ __all__ = [
     # Types
     'StatusType',
     'Encoding',
+    'parse_encoding',
     'DemodType',
     'WindowType',
 
