@@ -53,6 +53,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
 from .discovery import ChannelInfo
+from ._multicast import is_foreign_status
 from .utils import resolve_multicast_address
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,7 @@ class StatusListenerStats:
     packets_received: int = 0
     status_packets_decoded: int = 0
     decode_errors: int = 0
+    foreign_packets: int = 0        # from another radiod on this host
     updates_applied: int = 0
     callbacks_fired: int = 0
     callback_errors: int = 0
@@ -145,6 +147,7 @@ class StatusListener:
                 give faster ``stop()`` response at slightly higher CPU.
         """
         self.status_address = status_address
+        self._own_group: Optional[str] = None   # resolved when the socket opens
         self.interface = interface
         self.status_port = status_port
         self.socket_timeout = socket_timeout
@@ -281,6 +284,7 @@ class StatusListener:
 
     def _create_socket(self) -> socket.socket:
         mcast_addr = resolve_multicast_address(self.status_address, timeout=5.0)
+        self._own_group = mcast_addr
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -367,6 +371,12 @@ class StatusListener:
                 continue
 
             self.stats.status_packets_decoded += 1
+
+            # Another radiod on this host can answer for a channel number of
+            # ours, at 0 Hz and with its own clock pair (KFS-NW, 2026-12-16).
+            if is_foreign_status(status.get("status_dest"), self._own_group):
+                self.stats.foreign_packets += 1
+                continue
 
             ssrc = status.get("ssrc")
             if not ssrc:
