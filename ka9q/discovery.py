@@ -115,6 +115,40 @@ class ChannelInfo:
             self._anchor_pair = (self.gps_time, self.rtp_timesnap)
         else:
             self._anchor_pair = None
+        # (pair, monotonic receipt).  None here: a constructor cannot know
+        # when its pair arrived, and dataclasses.replace() of a 14-minute-old
+        # channel must not read as fresh.  The code that decodes a packet
+        # says so with mark_anchor_received().
+        self._anchor_receipt = None
+
+    def mark_anchor_received(self) -> "ChannelInfo":
+        """Stamp the current pair as received now; returns ``self``.
+
+        For code that builds a ChannelInfo from a STATUS packet it has just
+        read.  Does nothing when the channel holds no pair.
+        """
+        pair = self.get_anchor()
+        self._anchor_receipt = None if pair is None else (pair, time.monotonic())
+        return self
+
+    def anchor_age_s(self) -> Optional[float]:
+        """Seconds since this host received the current pair, on the
+        monotonic clock; ``None`` when there is no pair or nobody recorded
+        its arrival.  Unknown is not zero: treat ``None`` as unusable where
+        an old pair would do harm."""
+        return self.get_anchor_with_age()[1]
+
+    def get_anchor_with_age(self):
+        """``(pair, age_s)``, read so that the age belongs to that pair."""
+        receipt = getattr(self, '_anchor_receipt', None)
+        pair = self.get_anchor()
+        if pair is None or receipt is None or receipt[0] != pair:
+            # A listener may have written a new pair between the two reads;
+            # its receipt was written first, so one more look settles it.
+            receipt = getattr(self, '_anchor_receipt', None)
+            if pair is None or receipt is None or receipt[0] != pair:
+                return pair, None
+        return pair, max(0.0, time.monotonic() - receipt[1])
 
     def get_anchor(self) -> Optional[Tuple[Optional[int], Optional[int]]]:
         """Return the ``(gps_time, rtp_timesnap)`` anchor as a single
@@ -159,7 +193,9 @@ class ChannelInfo:
         """
         # Atomic pair first — this is the source of truth for
         # transactional readers.
-        self._anchor_pair = (gps_time, rtp_timesnap)
+        pair = (gps_time, rtp_timesnap)
+        self._anchor_receipt = (pair, time.monotonic())   # before the pair: see
+        self._anchor_pair = pair                          # get_anchor_with_age
         # Legacy field mirrors for backward compat.  Order doesn't
         # matter for the atomic story (consumers that need both should
         # use get_anchor); we update them so diagnostic code that reads
@@ -353,7 +389,7 @@ def discover_channels_native(status_address: str, listen_duration: float = 2.0,
                 demod_type=status.get('demod_type'),
                 output_channels=status.get('output_channels'),
                 filter_drops=status.get('filter_drops'),
-            )
+            ).mark_anchor_received()
             
             # Store or update channel info
             if ssrc not in channels:

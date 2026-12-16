@@ -1817,7 +1817,7 @@ class RadiodControl:
                     rtp_timesnap=status.get("rtp_timesnap"),
                     encoding=status.get("encoding", 0),
                     filter_drops=status.get("filter_drops"),
-                )
+                ).mark_anchor_received()
         finally:
             try:
                 sock.close()
