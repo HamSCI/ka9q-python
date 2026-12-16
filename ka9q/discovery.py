@@ -15,6 +15,7 @@ import socket
 import struct
 from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass
+from ._multicast import is_foreign_status
 from .utils import resolve_multicast_address
 
 logger = logging.getLogger(__name__)
@@ -368,6 +369,8 @@ def discover_channels_native(status_address: str, listen_duration: float = 2.0,
             if not ssrc:
                 logger.debug("Status packet missing SSRC, skipping")
                 continue
+            if is_foreign_status(status.get('status_dest'), multicast_addr):
+                continue  # another radiod on this host
             
             # Build ChannelInfo from status
             # Extract destination socket info

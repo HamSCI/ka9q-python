@@ -33,6 +33,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Union
+from ._multicast import is_foreign_status
 from .types import StatusType, CMD, Encoding, DemodType
 from .discovery import discover_channels
 from .exceptions import ConnectionError, CommandError, ValidationError
@@ -780,6 +781,9 @@ def decode_status_dict(buffer: bytes) -> dict:
             status['frequency'] = decode_double(data, optlen)
         elif type_val == StatusType.OUTPUT_SSRC:
             status['ssrc'] = decode_int32(data, optlen)
+        elif type_val == StatusType.STATUS_DEST_SOCKET:
+            # The sending radiod's own status group: which radiod this is.
+            status['status_dest'] = decode_socket(data, optlen).get('address')
         elif type_val == StatusType.AGC_ENABLE:
             status['agc_enable'] = decode_bool(data, optlen)
         elif type_val == StatusType.GAIN:
@@ -1794,6 +1798,8 @@ class RadiodControl:
                 except Exception:
                     continue
                 if status.get("ssrc") != ssrc:
+                    continue
+                if is_foreign_status(status.get("status_dest"), multicast_addr):
                     continue
                 freq = status.get("frequency", 0.0) or 0.0
                 if expected_freq is not None:
@@ -3656,6 +3662,9 @@ class RadiodControl:
                 if st is None or st.ssrc is None:
                     continue
                 if ssrcs is not None and st.ssrc not in ssrcs:
+                    continue
+                if is_foreign_status((st.status_dest_socket or {}).get("address"),
+                                     self.status_mcast_addr):
                     continue
                 try:
                     callback(st)
