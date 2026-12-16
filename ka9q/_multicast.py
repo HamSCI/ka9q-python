@@ -66,6 +66,18 @@ def iter_local_ipv4_interfaces() -> Iterator[Tuple[str, str]]:
         probe.close()
 
 
+def is_foreign_status(status_dest: "str | None", own_group: "str | None") -> bool:
+    """True when a status packet came from a radiod other than ours.
+
+    Every radiod puts its own status group in each status packet
+    (STATUS_DEST_SOCKET), whichever group it sends the packet to.  A status
+    socket hears every radiod on the host, and must: ours also sends status
+    to its data groups.  So compare names instead of narrowing the socket.
+    A packet that names no radiod passes.
+    """
+    return bool(status_dest and own_group and status_dest != own_group)
+
+
 def join_multicast_all_interfaces(sock: socket.socket,
                                   multicast_address: str) -> List[str]:
     """Join ``multicast_address`` on every local IPv4 interface.

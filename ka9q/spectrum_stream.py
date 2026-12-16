@@ -40,6 +40,7 @@ import threading
 import time
 from typing import Callable, Optional
 
+from ._multicast import is_foreign_status
 from .control import RadiodControl
 from .status import ChannelStatus, decode_status_packet
 from .types import DemodType
@@ -330,6 +331,9 @@ class SpectrumStream:
             if st is None or st.ssrc is None:
                 continue
             if st.ssrc != self._ssrc:
+                continue
+            if is_foreign_status((st.status_dest_socket or {}).get("address"),
+                                 self._control.status_mcast_addr):
                 continue
 
             # Only deliver if we actually got bin data
