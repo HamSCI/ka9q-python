@@ -14,8 +14,11 @@ import re
 import warnings
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
-SOURCE = REPO / "ka9q"
+import ka9q
+
+# The package as imported: the publish job tests the built wheel, with no
+# source tree beside the tests.
+SOURCE = Path(ka9q.__file__).resolve().parent
 
 PLAIN = frozenset([
 ])
