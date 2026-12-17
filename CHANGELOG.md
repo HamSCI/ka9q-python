@@ -1,5 +1,39 @@
 # Changelog
 
+## 3.32.0 (2026-12-17)
+
+### Status from another radiod is refused
+
+On a host with two radiods, every status socket hears both. The readers told
+them apart by channel number alone, so a client could take the other radiod's
+frequency and RTP/GPS pair for its own. Every status packet names its radiod's
+status group; `StatusListener`, `poll_channel()`, discovery, `listen_status`
+and the spectrum stream now compare it with the group they joined.
+
+### How old is an anchor pair
+
+`ChannelInfo.anchor_age_s()` and `get_anchor_with_age()` say how long ago this
+host received the radiod's RTP/GPS pair, on the monotonic clock. A pair of
+unknown age reads `None`, never fresh. `get_anchor()` is unchanged.
+
+### One parser for encoding names
+
+`parse_encoding()` takes every spelling radiod takes and raises `ValueError`
+on anything else. The `set` command uses it. Clients had six parsers of their
+own, and they disagreed on names such as `s16`.
+
+### The pilot detector (HamSCI radiod builds)
+
+`ChannelStatus` decodes the input anchor and the pilot report, and
+`RadiodControl.set_pilot()` turns the detector on for a channel. The tag
+numbers are provisional until ka9q-radio assigns them.
+
+### ka9q-radio pin
+
+The compatibility pin moves to 5766ec5c, the HamSCI fleet build, and
+`scripts/sync_types.py` resolves it against HamSCI/ka9q-radio. The pilot and
+sweep tags come from that build's headers; their numbers are unchanged.
+
 ## 3.31.1 (2026-11-30)
 
 ### Time that radiod skipped gets its own gap source
