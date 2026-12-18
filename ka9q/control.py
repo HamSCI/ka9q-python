@@ -1425,17 +1425,22 @@ class RadiodControl:
             ssrc: SSRC (channel identifier). If None, auto-allocated from parameters.
                   Auto-allocation uses allocate_ssrc() for deterministic, shareable SSRCs.
             lifetime: Optional channel auto-destruct timer (radiod commit 0f8b622+).
-                  None (default) = don't send; the channel inherits radiod's
-                  Template default (infinite). Integer value = sent verbatim as
-                  the LIFETIME tag, in radiod main-loop frames; 0 = infinite,
-                  >0 = decremented at the radiod frame rate (~50 frames/s at
-                  the default 20 ms blocktime, so 1000 frames ≈ 20 s) and the
-                  channel self-destructs at zero. Polling does NOT extend the
-                  lifetime (verified live 2026-08-12, audit finding F7): only
-                  a command that carries a LIFETIME tag refreshes the timer.
+                  Integer value = sent verbatim as the LIFETIME tag, in radiod
+                  main-loop frames; 0 = never expires, >0 = decremented at the
+                  radiod frame rate (~50 frames/s at the default 20 ms
+                  blocktime, so 1000 frames ≈ 20 s) and the channel
+                  self-destructs at zero. None (default) = send no tag; the
+                  channel then gets radiod's default lifetime for a dynamic
+                  channel, which depends on the radiod build: infinite on
+                  older builds, 20 s once ka9q-radio PR #316 lands. A client
+                  that wants a permanent channel must pass 0, never None.
+                  A LIFETIME tag sets the channel's starting lifetime
+                  (lifestart); every command packet radiod receives for the
+                  channel, a bare status poll included, reloads the timer
+                  from lifestart (radio_status.c decode_radio_commands).
                   Callers using a finite lifetime as crash-safe cleanup must
-                  periodically re-send set_channel_lifetime() (or
-                  tune(lifetime=...)).
+                  send some command (set_channel_lifetime(), tune(), a poll)
+                  more often than the lifetime runs out.
             low_edge: Channel filter low edge in Hz, relative to channel
                   center (typically negative for symmetric IQ filters).
                   None = use the preset's default. Useful for clients that
@@ -1886,7 +1891,10 @@ class RadiodControl:
                      (radiod commit 0f8b622+). When set, the LIFETIME tag is
                      included on the creation command and on the reuse-poll
                      so the channel's lifetime is refreshed regardless of its
-                     prior state. None (default) = don't touch lifetime.
+                     prior state. 0 = never expires. None (default) = send
+                     no tag, so a channel this call creates gets radiod's
+                     dynamic-channel default (20 s once ka9q-radio PR #316
+                     lands); pass 0 for a permanent channel.
                      See create_channel() for the full unit semantics.
             low_edge: Optional channel filter low edge in Hz (relative to
                      channel center). When specified, the requested filter is
@@ -2199,13 +2207,15 @@ class RadiodControl:
         ka9q-radio commit 0f8b622+ added a per-channel ``lifetime`` field
         that decrements every radiod main-loop frame (~50 frames/s at the
         default 20 ms blocktime; 1000 frames ≈ 20 s) and destroys the
-        channel when it reaches zero.  Bare polls do NOT extend the
-        lifetime (verified live 2026-08-12: a lifetime=1000 channel expired
-        on schedule through four poll_channel() calls — audit finding F7):
-        only a command carrying a LIFETIME tag refreshes the timer.  A
-        client using this for crash-safe cleanup must call this method (or
-        any command that includes a LIFETIME tag, e.g. tune(lifetime=...))
-        periodically as a keep-alive.
+        channel when it reaches zero.  The LIFETIME tag sets the starting
+        value (lifestart); every command packet radiod receives for the
+        channel, a bare status poll included, reloads the timer from it
+        (radio_status.c decode_radio_commands, read on fleet radiod
+        5766ec5c, 2026-12-18).  An earlier note here, from a live test of
+        2026-08-12 (audit finding F7), said only a LIFETIME-carrying
+        command refreshed the timer; that test most likely ran an older
+        radiod.  A client using a finite lifetime for crash-safe cleanup
+        calls this method periodically as its keep-alive.
 
         Args:
             ssrc: SSRC of the channel.

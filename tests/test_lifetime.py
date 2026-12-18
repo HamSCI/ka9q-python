@@ -269,3 +269,71 @@ class TestMultiStreamLifetime:
         multi, control = self._make_multi_with_mock_control()
         multi.set_channel_lifetime(99999, 6000)
         control.set_channel_lifetime.assert_not_called()
+
+
+def _lifetime_value(buf: bytes):
+    """Return the LIFETIME tag's decoded value, or None if absent."""
+    cp = 1
+    while cp < len(buf):
+        t = buf[cp]
+        cp += 1
+        if t == StatusType.EOL or cp >= len(buf):
+            break
+        optlen = buf[cp]
+        cp += 1
+        if t == StatusType.LIFETIME:
+            return int.from_bytes(buf[cp:cp + optlen], "big") if optlen else 0
+        cp += optlen
+    return None
+
+
+class TestExplicitZeroLifetime:
+    """ka9q-radio PR #316 gives a dynamic channel created WITHOUT a LIFETIME
+    tag a 20 s default.  A client that wants a permanent channel passes 0,
+    and 0 must reach the wire as a LIFETIME tag whose value is 0."""
+
+    def test_create_channel_zero_encodes_tag_with_value_zero(self):
+        control = _bare_control()
+        sent = _capture_send(control)
+        control.create_channel(frequency_hz=14_074_000.0, preset="iq",
+                               ssrc=12345, lifetime=0)
+        assert _lifetime_value(sent[0]) == 0
+
+    def test_create_channel_none_sends_no_tag(self):
+        control = _bare_control()
+        sent = _capture_send(control)
+        control.create_channel(frequency_hz=14_074_000.0, preset="iq",
+                               ssrc=12345)
+        assert _lifetime_value(sent[0]) is None
+
+    def test_set_channel_lifetime_zero_encodes_value_zero(self):
+        control = _bare_control()
+        sent = _capture_send(control)
+        control.set_channel_lifetime(ssrc=12345, lifetime=0)
+        assert _lifetime_value(sent[0]) == 0
+
+    def test_finite_value_round_trips(self):
+        control = _bare_control()
+        sent = _capture_send(control)
+        control.create_channel(frequency_hz=14_074_000.0, preset="iq",
+                               ssrc=12345, lifetime=6000)
+        assert _lifetime_value(sent[0]) == 6000
+
+    def test_multistream_restore_reapplies_zero(self):
+        from ka9q.multi_stream import MultiStream
+        from ka9q.discovery import ChannelInfo
+        control = MagicMock()
+        control.ensure_channel.return_value = ChannelInfo(
+            ssrc=12345, preset="iq", sample_rate=12000,
+            frequency=14_074_000.0, snr=0.0,
+            multicast_address="239.1.2.3", port=5004)
+        multi = MultiStream(control=control)
+        multi.add_channel(frequency_hz=14_074_000.0, preset="iq",
+                          sample_rate=12000, lifetime=0)
+        assert control.ensure_channel.call_args.kwargs["lifetime"] == 0
+        ssrc = next(iter(multi._slots))
+        slot = multi._slots[ssrc]
+        slot.dropped = True
+        control.ensure_channel.reset_mock()
+        multi._attempt_restore(ssrc, slot)
+        assert control.ensure_channel.call_args.kwargs["lifetime"] == 0
