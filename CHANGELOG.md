@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.32.1 (2026-12-20)
+
+### Compatible with the v3.100 fork of ka9q-radio
+
+The compat pin moves to the HamSCI fleet build 14215c08: ka9q-radio main
+fd7be63d plus six HamSCI pull requests (slip-fix #267, pilot-v2 #268,
+dechirp #303, block-skip #304, fx3-stats #363, fft-late #326).
+
+`StatusType` gains the two tags upstream added for FM squelch, `DCS_CODE`
+(122) and `DCS_INVERTED` (123). No other value moves. Older releases skip
+these tags as unknown, so they read this radiod's status unchanged.
+
 ## 3.32.0 (2026-12-17)
 
 ### Status from another radiod is refused
