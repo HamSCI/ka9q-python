@@ -12,4 +12,4 @@ Usage:
     print(f"Compatible with ka9q-radio at {KA9Q_RADIO_COMMIT}")
 """
 
-KA9Q_RADIO_COMMIT: str = "35e4ea6614ea76934da3632e06596a4da361236d"
+KA9Q_RADIO_COMMIT: str = "72920d2ac94b61db834f11cb72bd5abdddc08bb7"
