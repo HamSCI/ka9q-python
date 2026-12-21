@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.32.2 (2026-12-21)
+
+### Compatible with the rebuilt v3.100 fork of ka9q-radio
+
+The compat pin moves to the HamSCI fleet build 35e4ea66. It adds two
+things to 14215c08. A dechirp channel now blanks the block it receives
+after a filter skip, because that block's LO was set for an earlier block
+(#303). And the radiod rate line carries the FX3 DMA rate again; an
+earlier rebuild had dropped it. Neither change touches the status
+protocol, so no `StatusType` value moves.
+
+The LIFETIME docstrings now say what radiod does: any command packet,
+a bare poll included, reloads a channel's lifetime timer. A LIFETIME tag
+only sets the value it reloads to.
+
 ## 3.32.1 (2026-12-20)
 
 ### Compatible with the v3.100 fork of ka9q-radio
