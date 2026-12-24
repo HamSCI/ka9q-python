@@ -331,14 +331,13 @@ def generate_types_py(
 # ---------------------------------------------------------------------------
 # Diff / check / apply
 # ---------------------------------------------------------------------------
-# StatusType tags HamSCI defines ahead of upstream ka9q-radio (the dechirp
-# and pilot branches).  generate_types_py() emits them into types.py so --apply is
+# StatusType tags HamSCI defines ahead of upstream ka9q-radio (the pilot
+# branch).  generate_types_py() emits them into types.py so --apply is
 # idempotent; _check_enum() tolerates them as EXTRA, fails if upstream reuses
 # one of the numbers under another name, and warns once upstream has the name
 # (then delete the entry here).
 PENDING_UPSTREAM_STATUS_TABLE = [
-    ("SWEEP_EPOCH_FRAC", 216, "fraction of an input sample after SWEEP_EPOCH_SAMPLE (double)"),
-    ("SWEEP_EPOCH_SAMPLE", 217, "input-counter index of a recent sweep start (SIGNED int64)"),
+    # SWEEP_EPOCH_SAMPLE/FRAC (217/216) left this table 2026-12-24: upstream since dechirp (#303).
     # TS-1 pilot detector and input anchor (the pilot branch)
     ("PILOT_ENABLE", 218, "bool, command and status: the pilot detector on for this channel"),
     ("PILOT_BATTERY", 228, "vector of 8 floats: the fold's quality numbers"),

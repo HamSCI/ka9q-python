@@ -147,6 +147,6 @@ def test_check_flags_upstream_reuse_of_pending_number():
         "sync_types", pathlib.Path(__file__).parent.parent / "scripts" / "sync_types.py")
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
-    issues = m._check_enum("StatusType", [("SOMETHING_ELSE", 216, "")],
-                           {"SOMETHING_ELSE": 216, "SWEEP_EPOCH_FRAC": 216})
+    issues = m._check_enum("StatusType", [("SOMETHING_ELSE", 218, "")],
+                           {"SOMETHING_ELSE": 218, "PILOT_ENABLE": 218})
     assert any("REUSES" in i for i in issues)
