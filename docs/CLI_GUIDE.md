@@ -9,6 +9,7 @@ ka9q list   HOST                                Discover channels
 ka9q query  HOST [--ssrc N] [--field PATH] [--json] [--watch]
 ka9q set    HOST --ssrc N PARAM VALUE            Change a parameter
 ka9q tui    [HOST] [--ssrc N]                    Launch the Textual TUI
+ka9q listen HOST --ssrc N [-o DEST]              Play one existing stream
 ```
 
 ---
@@ -28,13 +29,15 @@ Installing the package puts `ka9q` on your `$PATH`:
 pip install -e .[dev]          # developer install from source
 pip install ka9q-python        # from PyPI
 pip install ka9q-python[tui]   # pulls textual, enables `ka9q tui`
+pip install ka9q-python[listen]  # sounddevice + soxr: sound card and --rate for `ka9q listen`
+pip install ka9q-python[opus]  # opuslib, to listen to Opus channels
 ```
 
 Verify:
 
 ```
 $ ka9q --help
-usage: ka9q [-h] [--interface INTERFACE] {list,query,set,tui} ...
+usage: ka9q [-h] [--interface INTERFACE] {list,query,set,tui,listen} ...
 ```
 
 ---
@@ -268,6 +271,57 @@ same `discover_radiod_services()` / `discover_channels()` used by
 `ka9q list`. New in v3.9.
 
 Full TUI reference: [TUI_GUIDE.md](TUI_GUIDE.md).
+
+---
+
+## `ka9q listen HOST --ssrc N`
+
+Play one stream that already exists: the first step toward a Python
+counterpart of ka9q-radio's `monitor`
+([`ka9q/listen.py`](../ka9q/listen.py)). It creates no channel. It
+finds the SSRC by discovery, asks radiod for that channel's status (one
+poll, as `query` sends), and receives the stream.
+
+```
+ka9q listen HOST --ssrc N                     # through the sound card
+ka9q listen HOST --ssrc N -o capture.wav      # 16-bit WAV file
+ka9q listen HOST --ssrc N -o - | aplay -q -f S16_LE -r 12000 -c 1
+ka9q listen HOST --ssrc N -o - --format f32le --seconds 60 > x.f32
+```
+
+| Flag | Meaning |
+|---|---|
+| `-o DEST` | `-` raw PCM on stdout; `FILE.wav` a WAV file; any other path raw PCM. Default: the sound card (needs the `listen` extra and PortAudio) |
+| `--format` | raw PCM format, `s16le` (default) or `f32le` |
+| `--gain DB\|auto` | fixed gain, or `auto` (default) |
+| `--rate HZ` | resample to this rate (needs `soxr`) |
+| `--seconds S` | stop after S seconds (default: until Ctrl-C) |
+| `--device`, `--playout S` | sound device, and the sound card's playout buffer (default 0.1 s) |
+| `-q` | no status line |
+
+With `-o -`, listen prints the matching `aplay` line on stderr. Once a
+second it prints the stream's input level, the gain it applies, and the
+gaps it has filled.
+
+**Why the gain defaults to auto.** Fleet channels often run with
+radiod's AGC off and a fixed gain, so their audio arrives near
+−100 dBFS. That level sits below the smallest step a 16-bit sample can
+hold (about −90 dBFS), and the audio would play or save as silence.
+`auto` aims at −20 dBFS. It cuts at once when a block would clip and
+rises at most 6 dB a second.
+
+**Channels.** Mono audio plays as one channel. A linear-mode stereo
+channel (I/Q) plays as two, I left and Q right, as `monitor` plays it;
+so does WFM stereo. Opus channels need the `opus` extra. Spectrum and
+AX.25 channels carry no audio, and listen refuses them.
+
+**Where it runs.** radiod's multicast seldom leaves the station's own
+network, and some stations send with TTL 0, which keeps every stream on
+the station host itself. On those, run listen on the station, with
+`-o` to a file or a pipe.
+
+Exit status: 0 when audio arrived, 1 when none did, 2 for an unknown
+SSRC, a refused channel, or a missing extra.
 
 ---
 

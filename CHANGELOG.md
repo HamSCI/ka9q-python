@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### `ka9q listen`: play one existing stream
+
+The first step toward a Python counterpart of ka9q-radio's `monitor`.
+`ka9q listen HOST --ssrc N` plays an existing stream through the sound
+card, or writes it to a WAV file or as raw PCM to stdout (`-o`). It
+creates no channel. Its gain defaults to automatic, because fleet
+channels with radiod's AGC off arrive near −100 dBFS, below what a
+16-bit sample can hold. It handles mono, I/Q and WFM stereo as two
+channels, and Opus with the `opus` extra. A new `listen` extra pulls
+`sounddevice` and `soxr`. The pieces in `ka9q/listen.py` (decoding to
+frames, a playout buffer, automatic gain, sinks) are meant to carry
+over to a multi-stream monitor.
+
 ## 3.32.2 (2026-12-21)
 
 ### Compatible with the rebuilt v3.100 fork of ka9q-radio

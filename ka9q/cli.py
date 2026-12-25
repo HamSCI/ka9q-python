@@ -284,6 +284,26 @@ def cmd_tui(args: argparse.Namespace) -> int:
     return run_tui(args.host, ssrc=args.ssrc, interface=args.interface)
 
 
+def _parse_gain(v: str) -> Optional[float]:
+    return None if v.lower() == "auto" else float(v)
+
+
+def cmd_listen(args: argparse.Namespace) -> int:
+    from .listen import ListenError, run_listen
+    try:
+        return run_listen(args.host, args.ssrc, output=args.output,
+                          fmt=args.format, rate=args.rate, gain_db=args.gain,
+                          seconds=args.seconds,
+                          # sounddevice takes a number as an index, a string as a name
+                          device=int(args.device) if args.device and args.device.isdigit()
+                          else args.device,
+                          playout_s=args.playout, quiet=args.quiet,
+                          interface=args.interface)
+    except (ListenError, RuntimeError) as exc:
+        print(f"ka9q listen: {exc}", file=sys.stderr)
+        return 2
+
+
 # ---------------------------------------------------------------------------
 # Top-level parser
 # ---------------------------------------------------------------------------
@@ -323,6 +343,28 @@ def build_parser() -> argparse.ArgumentParser:
                     help="radiod host (omit to pick from mDNS discovery)")
     pt.add_argument("--ssrc", type=int, help="Focus a specific SSRC at startup")
     pt.set_defaults(func=cmd_tui)
+
+    pn = sub.add_parser(
+        "listen", help="Play one existing stream (sound card, WAV, or raw PCM)",
+        description="Play one radiod stream that already exists. Creates no "
+                    "channel. Without -o it plays through the sound card.")
+    pn.add_argument("host", help="radiod status address, e.g. hf-status.local")
+    pn.add_argument("--ssrc", type=int, required=True, help="the stream to play")
+    pn.add_argument("-o", "--output", metavar="DEST",
+                    help="'-' for raw PCM on stdout, FILE.wav for WAV, any other "
+                         "path for raw PCM (default: sound card)")
+    pn.add_argument("--format", choices=["s16le", "f32le"], default="s16le",
+                    help="raw PCM format for -o (default s16le)")
+    pn.add_argument("--rate", type=int, help="resample to this rate (needs soxr)")
+    pn.add_argument("--gain", type=_parse_gain, default=None, metavar="DB|auto",
+                    help="fixed gain in dB, or 'auto' (the default) to bring "
+                         "the audio to about -20 dBFS")
+    pn.add_argument("--seconds", type=float, help="stop after this many seconds")
+    pn.add_argument("--device", help="sound device name or number (sounddevice)")
+    pn.add_argument("--playout", type=float, default=0.1,
+                    help="sound-card playout buffer in seconds (default 0.1)")
+    pn.add_argument("-q", "--quiet", action="store_true", help="no status line")
+    pn.set_defaults(func=cmd_listen)
 
     return p
 
