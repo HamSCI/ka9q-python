@@ -104,35 +104,87 @@ spectrum), so not every cell is populated for every channel.
 
 ## Keybindings
 
-Modeled after `control`. Parameter keys open a single-line modal
-prompt; toggle keys act immediately.
+A letter does what the same letter does in ka9q-radio's ncurses
+`control` (control.c, `process_keyboard`). Commands `control` lacks sit
+on letters `control` leaves unused. Parameter keys open a single-line
+prompt; toggle keys act at once.
 
-| Key | Action | Setter |
+### Tuning cursor
+
+As in `control`, the arrow keys tune whichever item the cursor (▶ in the
+Tuning panel) points at: carrier, first LO, filter low edge, filter high
+edge, shift.
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | Raise / lower the item by one step |
+| `←` / Backspace, `→` | Step ×10, ÷10 (1 mHz to 1 GHz) |
+| Tab / PgDn, Shift-Tab / PgUp | Next, previous item |
+| Home | Back to the carrier |
+| `l` | Lock the carrier or first LO against the arrows |
+
+Quick presses add up: the TUI remembers what it sent and takes radiod's
+values again 1.5 s after the last arrow. The filter edges cannot cross.
+Two differences from `control`: the filter edges step in hertz (control
+steps them 1000× coarser), and the locks, as in `control`, live only in
+this client. radiod has no LOCK command handler, so before this change
+`l` did nothing at all.
+
+### Commands shared with `control`
+
+| Key | Action | Verb / setter |
 |---|---|---|
-| `f` | Carrier frequency (Hz) | `set_frequency` |
-| `p` | Preset / mode | `set_preset` |
-| `S` | Sample rate (Hz) | `set_sample_rate` |
-| `s` | Squelch open (dB) | `set_squelch` |
-| `G` | RF gain (dB) | `set_rf_gain` |
-| `A` | RF attenuation (dB) | `set_rf_attenuation` |
-| `g` | Linear gain (dB) | `set_gain` |
-| `H` | Headroom (dB) | `set_headroom` |
-| `L` | AGC threshold (dB) | `set_agc_threshold` |
-| `R` | AGC recovery (dB/s) | `set_agc_recovery_rate` |
-| `T` | AGC hang time (s) | `set_agc_hangtime` |
-| `P` | PLL bandwidth (Hz) | `set_pll` |
-| `K` | Kaiser β | `set_kaiser_beta` |
-| `e` | Output encoding (S16LE, F32LE, OPUS…) | `set_output_encoding` |
-| `b` | Opus bitrate (bps) | `set_opus_bitrate` |
-| `t` | PL tone (Hz, 0 off) | `set_pl_tone` |
-| `D` | Demod type (linear/fm/wfm/spect) | `set_demod_type` |
-| `l` | Toggle channel lock | `set_lock` |
-| `i` | Toggle independent sideband | `set_independent_sideband` |
-| `v` | Toggle envelope detection | `set_envelope_detection` |
-| `x` | Toggle FM threshold-extend | `set_fm_threshold_extension` |
-| `M` | Re-pick radiod / SSRC | — |
-| `?` / `h` | Show help overlay | — |
+| `f` | Carrier frequency (Hz) | `frequency` |
+| `p` / `m` | Preset | `preset` |
+| `S` | Output sample rate (Hz) | `sample-rate` |
+| `s` | Squelch open SNR (dB); also turns SNR squelch on | `squelch-open` |
+| `t` | Channel lifetime (frames, ~50/s) | `lifetime` |
+| `T` | AGC hang time (s) | `agc-hangtime` |
+| `P` | PLL loop bandwidth (Hz) | `pll-bw` |
+| `L` | AGC threshold (dB) | `agc-threshold` |
+| `R` | AGC recovery rate (dB/s) | `agc-recovery` |
+| `H` | Headroom (dB) | `headroom` |
+| `G` | RF gain (dB) | `rf-gain` |
+| `A` | RF attenuation (dB) | `rf-atten` |
+| `g` | Linear gain (dB) | `gain` |
+| `a` | Spectrum FFT averaging (frames) | `spectrum-avg` |
+| `b` | Opus bitrate (bit/s, 0 = auto) | `opus-bitrate` |
+| `x` | Toggle Opus DTX | `opus-dtx` |
+| `B` | Packet buffering (blocks, 0-12) | `max-delay` |
+| `C` | Spectrum crossover (Hz) | `crossover` |
+| `k` / `w` | Spectrum shape parameter (β or σ) | `spectrum-shape` |
+| `K` | Filter2 Kaiser β | `filter2-beta` |
+| `W` | FFT window type (number or name) | `window` |
+| `v` | Spectrum FFT overlap (0-1) | `spectrum-overlap` |
+| `o` | Options: `mono stereo isb pll square agc`, `!` turns off | `options` |
+| `O` | Aux option bit 0-63, `!` clears | `aux-option` |
+| `u` | Data channel status rate | `status-interval` |
+| `e` | Output encoding (S16LE, F32LE, OPUS…) | `encoding` |
+| `F` | Filter2 block size (0-10) | `filter2` |
+| `D` | Output destination (name/address[:port]) | `destination` |
+| `r` | TUI poll period (s) | — |
+| `?` / `h` | Help | — |
 | `q` / Ctrl-C | Quit | — |
+
+### TUI-only commands
+
+| Key | Action | Verb / setter |
+|---|---|---|
+| `c` | CTCSS / PL tone (Hz, 0 off) | `pl-tone` |
+| `d` | Demod type (linear/fm/wfm/spect) | `demod-type` |
+| `i` | Toggle independent sideband | `isb` |
+| `E` | Toggle envelope detection | `envelope` |
+| `X` | Toggle FM threshold extension | `threshold-extend` |
+| `J` | Channel filter Kaiser β | `kaiser-beta` |
+| `M` | Re-pick radiod / SSRC | — |
+
+Until 3.32.x four letters did something else: `t` set the PL tone, `x`
+threshold extension, `v` envelope detection and `D` the demod type, and
+`K` set the channel filter's β rather than filter2's. They now match
+`control`; those commands moved to `c`, `X`, `E`, `d` and `J`.
+
+`control`'s mouse support (click a tuning digit, a preset or an option)
+has no TUI counterpart yet.
 
 Prompt keys dispatch through `SET_VERBS` in
 [cli.py:163](../ka9q/cli.py#L163), so any value accepted by `ka9q set`

@@ -2728,15 +2728,20 @@ class RadiodControl:
         logger.info(f"Setting pilot for SSRC {ssrc}: {'on' if enable else 'off'}")
         self.send_command(cmdbuffer)
 
-    def set_pll(self, ssrc: int, enable: bool, bandwidth_hz: Optional[float] = None, square: bool = False):
+    def set_pll(self, ssrc: int, enable: Optional[bool] = None,
+                bandwidth_hz: Optional[float] = None, square: Optional[bool] = None):
         """
         Configure PLL (Phase-Locked Loop) for carrier tracking in linear modes
         
         Args:
             ssrc: SSRC of the channel
-            enable: Enable PLL carrier tracking
+            enable: Enable (True) or disable (False) PLL carrier tracking;
+                None leaves it unchanged
             bandwidth_hz: PLL loop bandwidth in Hz (optional, default depends on mode)
-            square: Enable squaring loop for suppressed carrier reception (default: False)
+            square: Enable (True) or disable (False) the squaring loop for
+                suppressed-carrier reception; None leaves it unchanged.
+                Through 3.32.x ``square=False`` sent nothing, so it
+                could not turn squaring off.
         
         Example:
             >>> # Enable PLL for coherent AM reception
@@ -2749,12 +2754,15 @@ class RadiodControl:
         cmdbuffer = bytearray()
         cmdbuffer.append(CMD)
         
-        encode_int(cmdbuffer, StatusType.PLL_ENABLE, 1 if enable else 0)
+        if enable is None and bandwidth_hz is None and square is None:
+            raise ValidationError("set_pll needs enable, bandwidth_hz or square")
+        if enable is not None:
+            encode_int(cmdbuffer, StatusType.PLL_ENABLE, 1 if enable else 0)
         if bandwidth_hz is not None:
             _validate_positive(bandwidth_hz, "PLL bandwidth")
             encode_float(cmdbuffer, StatusType.PLL_BW, bandwidth_hz)
-        if square:
-            encode_int(cmdbuffer, StatusType.PLL_SQUARE, 1)
+        if square is not None:
+            encode_int(cmdbuffer, StatusType.PLL_SQUARE, 1 if square else 0)
         
         encode_int(cmdbuffer, StatusType.OUTPUT_SSRC, ssrc)
         encode_int(cmdbuffer, StatusType.COMMAND_TAG, secrets.randbits(31))
@@ -3102,7 +3110,8 @@ class RadiodControl:
         """Deprecated: use set_max_delay() instead."""
         self.set_max_delay(ssrc, min_blocks)
     
-    def set_filter2(self, ssrc: int, blocksize: int, kaiser_beta: Optional[float] = None):
+    def set_filter2(self, ssrc: int, blocksize: Optional[int] = None,
+                    kaiser_beta: Optional[float] = None):
         """
         Configure secondary filter (linear modes only)
         
@@ -3110,7 +3119,9 @@ class RadiodControl:
         
         Args:
             ssrc: SSRC of the channel
-            blocksize: Filter blocksize (0 to disable, 1-10 to enable)
+            blocksize: Filter blocksize (0 to disable, 1-10 to enable).
+                None leaves it unchanged, so a call can send β alone, as
+                ka9q-radio's ``control`` does with its ``K`` key.
             kaiser_beta: Kaiser window beta for filter2 (optional)
         
         Example:
@@ -3118,13 +3129,16 @@ class RadiodControl:
             >>> control.set_filter2(ssrc=12345, blocksize=0)  # Disable
         """
         _validate_ssrc(ssrc)
-        if not (0 <= blocksize <= 10):
+        if blocksize is None and kaiser_beta is None:
+            raise ValidationError("set_filter2 needs blocksize, kaiser_beta or both")
+        if blocksize is not None and not (0 <= blocksize <= 10):
             raise ValidationError(f"blocksize must be 0-10, got {blocksize}")
         
         cmdbuffer = bytearray()
         cmdbuffer.append(CMD)
         
-        encode_int(cmdbuffer, StatusType.FILTER2, blocksize)
+        if blocksize is not None:
+            encode_int(cmdbuffer, StatusType.FILTER2, blocksize)
         if kaiser_beta is not None:
             encode_float(cmdbuffer, StatusType.FILTER2_KAISER_BETA, kaiser_beta)
         

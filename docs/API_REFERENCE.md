@@ -146,7 +146,7 @@ Tuning & filter:
 - `set_sweep(ssrc, rate_hz_per_s, period_s, duration_s=None, start_s=0.0)`  (replaces retired `set_doppler`, which now raises)
 - `set_filter(ssrc, low_edge=None, high_edge=None, kaiser_beta=None)`
 - `set_kaiser_beta(ssrc, beta)`
-- `set_filter2(ssrc, blocksize, kaiser_beta=None)`
+- `set_filter2(ssrc, blocksize=None, kaiser_beta=None)` — either alone, or both
 
 Gain / AGC:
 - `set_gain(ssrc, gain_db)`
@@ -161,7 +161,7 @@ Gain / AGC:
 
 Demod-specific:
 - `set_demod_type(ssrc, demod_type)`  (see [`DemodType`](#demodtype))
-- `set_pll(ssrc, enable, bandwidth_hz=None, square=False)`
+- `set_pll(ssrc, enable=None, bandwidth_hz=None, square=None)` — None leaves a setting unchanged; `square=False` turns squaring off
 - `set_squelch(ssrc, enable=True, open_snr_db=None, close_snr_db=None)`
 - `set_output_channels(ssrc, channels)`  (1 or 2)
 - `set_independent_sideband(ssrc, enable)`
