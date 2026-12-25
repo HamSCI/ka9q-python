@@ -284,14 +284,37 @@ def cmd_tui(args: argparse.Namespace) -> int:
     return run_tui(args.host, ssrc=args.ssrc, interface=args.interface)
 
 
+def _parse_freq(v: str) -> float:
+    """14074000, 14.074M, 14074k or 14.074e6 -> Hz."""
+    t = v.strip().lower()
+    scale = {"k": 1e3, "m": 1e6, "g": 1e9}.get(t[-1:], None)
+    if scale is not None:
+        return float(t[:-1]) * scale
+    return float(t)
+
+
 def _parse_gain(v: str) -> Optional[float]:
     return None if v.lower() == "auto" else float(v)
 
 
 def cmd_listen(args: argparse.Namespace) -> int:
+    import signal
     from .listen import ListenError, run_listen
+
+    def _stop(signum, frame):
+        # A plain kill or a dropped ssh session ends listen like Ctrl-C,
+        # so it still removes the channel it asked radiod for.
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            signal.signal(sig, _stop)
     try:
-        return run_listen(args.host, args.ssrc, output=args.output,
+        if args.ssrc is not None and args.frequency is not None:
+            print("ka9q listen: give --ssrc or --frequency, not both", file=sys.stderr)
+            return 2
+        return run_listen(args.host, args.ssrc, frequency=args.frequency,
+                          preset=args.preset, sample_rate=args.samprate,
+                          output=args.output,
                           fmt=args.format, rate=args.rate, gain_db=args.gain,
                           seconds=args.seconds,
                           # sounddevice takes a number as an index, a string as a name
@@ -345,11 +368,23 @@ def build_parser() -> argparse.ArgumentParser:
     pt.set_defaults(func=cmd_tui)
 
     pn = sub.add_parser(
-        "listen", help="Play one existing stream (sound card, WAV, or raw PCM)",
-        description="Play one radiod stream that already exists. Creates no "
-                    "channel. Without -o it plays through the sound card.")
-    pn.add_argument("host", help="radiod status address, e.g. hf-status.local")
-    pn.add_argument("--ssrc", type=int, required=True, help="the stream to play")
+        "listen", help="Play a radiod stream (sound card, WAV, or raw PCM)",
+        description="Play one radiod stream through the sound card (or -o). "
+                    "With --frequency, ask the radiod for a channel of our own, "
+                    "sent to this host's multicast group and removed on exit. "
+                    "With --ssrc, play a channel that already exists. With "
+                    "neither, choose from the radiod's channels; without HOST, "
+                    "choose from the radiods announced on the network.")
+    pn.add_argument("host", nargs="?",
+                    help="radiod status name, e.g. ac0g-b1-a-status.local "
+                         "(omit to choose from the radiods announced on the LAN)")
+    pn.add_argument("--ssrc", type=int, help="play this existing stream")
+    pn.add_argument("--frequency", "-f", type=_parse_freq, metavar="HZ",
+                    help="ask for a channel here: 14074000, 14.074M or 14074k")
+    pn.add_argument("--preset", "-m", default="usb",
+                    help="mode of the requested channel (default usb)")
+    pn.add_argument("--samprate", type=int, default=12000,
+                    help="sample rate of the requested channel (default 12000)")
     pn.add_argument("-o", "--output", metavar="DEST",
                     help="'-' for raw PCM on stdout, FILE.wav for WAV, any other "
                          "path for raw PCM (default: sound card)")

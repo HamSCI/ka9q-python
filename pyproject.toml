@@ -43,6 +43,7 @@ opus = [
 listen = [
     "sounddevice>=0.4",
     "soxr>=0.3",
+    "zeroconf>=0.100",
 ]
 
 [project.scripts]

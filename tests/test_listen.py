@@ -347,3 +347,180 @@ def test_run_listen_ends_when_the_reader_goes(monkeypatch, tmp_path):
                  seconds=30, err=err)
     assert _time.monotonic() - t0 < 5
     assert "output closed" in err.getvalue()
+
+
+# --- requesting a channel of our own ---------------------------------------
+
+def _patch_control(monkeypatch, channel=None, status=None, made=None):
+    import ka9q.control as control_mod
+    import ka9q.stream as stream_mod
+    ctl = MagicMock(name="RadiodControl")
+    ctl.ensure_channel.return_value = channel or _channel(ssrc=4242)
+    ctl.poll_status.return_value = status
+    if status is None:
+        ctl.poll_status.side_effect = TimeoutError("no status")
+
+    def factory(*a, **k):
+        if made is not None:
+            made.update(k)
+        return ctl
+    monkeypatch.setattr(control_mod, "RadiodControl", factory)
+    _FakeStream.made = []
+    monkeypatch.setattr(stream_mod, "RadiodStream", _FakeStream)
+    return ctl
+
+
+def test_frequency_asks_radiod_for_our_own_channel_and_removes_it(monkeypatch, tmp_path):
+    made = {}
+    ctl = _patch_control(monkeypatch, made=made)
+    err = io.StringIO()
+    rc = L.run_listen("b1-status.local", frequency=7.074e6, preset="usb",
+                      output=str(tmp_path / "x.wav"), seconds=0.01, err=err)
+    assert rc == 0
+    assert made["client_id"].startswith("ka9q-listen@")      # own multicast group
+    kw = ctl.ensure_channel.call_args.kwargs
+    assert kw["frequency_hz"] == 7.074e6 and kw["preset"] == "usb"
+    assert kw["sample_rate"] == 12000 and kw["agc_enable"] == 1
+    assert kw["lifetime"] == L.LIFETIME_FRAMES
+    assert "destination" not in kw                          # derived from client_id
+    ctl.remove_channel.assert_called_once_with(4242)
+    # The lifetime drops to ~1 s before the removal, so radiod reaps at once.
+    names = [c[0] for c in ctl.method_calls if c[0] in ("set_channel_lifetime", "remove_channel")]
+    assert names[-2:] == ["set_channel_lifetime", "remove_channel"]
+    ctl.set_channel_lifetime.assert_called_with(4242, L.REAP_FRAMES)
+    ctl.close.assert_called_once()
+    assert "made SSRC 4242" in err.getvalue()
+
+
+def test_requested_channel_is_removed_even_when_playing_fails(monkeypatch, tmp_path):
+    ctl = _patch_control(monkeypatch)
+    monkeypatch.setattr(L, "check_listenable",
+                        MagicMock(side_effect=L.ListenError("refused")))
+    with pytest.raises(L.ListenError):
+        L.run_listen("b1-status.local", frequency=7.074e6,
+                     output=str(tmp_path / "x.wav"), seconds=0.01, err=io.StringIO())
+    ctl.remove_channel.assert_called_once_with(4242)
+
+
+def test_an_existing_ssrc_is_never_removed(monkeypatch, tmp_path):
+    _patch(monkeypatch, {SSRC: _channel()})
+    import ka9q.control as control_mod
+    ctl = control_mod.RadiodControl()
+    L.run_listen("radiod.local", SSRC, output=str(tmp_path / "x.wav"),
+                 seconds=0.01, err=io.StringIO())
+    ctl.ensure_channel.assert_not_called()
+    ctl.remove_channel.assert_not_called()
+
+
+def test_keepalive_refreshes_the_lifetime():
+    ctl = MagicMock()
+    k = L._Keepalive(ctl, 99, every_s=0.01)
+    k.start()
+    import time as _time
+    _time.sleep(0.08)
+    k.stop()
+    assert ctl.set_channel_lifetime.call_count >= 3
+    ctl.set_channel_lifetime.assert_called_with(99, L.LIFETIME_FRAMES)
+
+
+# --- pickers ---------------------------------------------------------------
+
+def test_without_ssrc_or_frequency_listen_offers_the_channels(monkeypatch, tmp_path):
+    chans = {1: _channel(ssrc=1, frequency=10e6), 2: _channel(ssrc=2, frequency=5e6)}
+    _patch(monkeypatch, chans)
+    asked = {}
+
+    def choose(prompt, n):
+        asked["n"] = n
+        return 1                     # second row by frequency: 10 MHz, SSRC 1
+    err = io.StringIO()
+    rc = L.run_listen("radiod.local", output=str(tmp_path / "x.wav"), seconds=0.01,
+                      err=err, choose=choose)
+    assert rc == 0 and asked["n"] == 2
+    listing = err.getvalue()
+    assert listing.index("5.000000 MHz") < listing.index("10.000000 MHz")
+    assert "SSRC 1: 10.000000 MHz" in listing
+
+
+def test_without_host_listen_offers_the_announced_radiods(monkeypatch):
+    import ka9q.discovery as disc_mod
+    monkeypatch.setattr(disc_mod, "discover_radiod_services", lambda timeout: [
+        {"name": "AC0G B1 A", "hostname": "ac0g-b1-a-status.local", "address": "239.1.1.1", "port": 5006},
+        {"name": "AC0G B1 B", "hostname": "ac0g-b1-b-status.local", "address": "239.1.1.2", "port": 5006},
+    ])
+    err = io.StringIO()
+    assert L.pick_radiod(err, choose=lambda p, n: 1) == "ac0g-b1-b-status.local"
+    assert "AC0G B1 A" in err.getvalue()
+
+
+def test_no_terminal_to_choose_on_is_a_clear_error(tmp_path):
+    with pytest.raises(L.ListenError, match="no terminal"):
+        L._read_choice("x: ", 3, tty_path=str(tmp_path / "missing" / "tty"))
+
+
+def test_read_choice_retries_until_a_valid_number(tmp_path):
+    p = tmp_path / "tty"
+    p.write_text("9\nabc\n2\n")
+    assert L._read_choice("n: ", 3, tty_path=str(p)) == 1
+
+
+# --- CLI additions ---------------------------------------------------------
+
+@pytest.mark.parametrize("text,hz", [("14074000", 14074000.0), ("14.074M", 14074000.0),
+                                     ("14074k", 14074000.0), ("14.074e6", 14074000.0)])
+def test_cli_frequency_forms(text, hz):
+    a = build_parser().parse_args(["listen", "h", "-f", text])
+    assert a.frequency == hz and a.ssrc is None and a.preset == "usb"
+
+
+def test_cli_host_is_optional():
+    a = build_parser().parse_args(["listen"])
+    assert a.host is None
+
+
+def test_cli_refuses_ssrc_and_frequency_together(capsys):
+    from ka9q.cli import main
+    assert main(["listen", "h", "--ssrc", "1", "-f", "7M"]) == 2
+    assert "not both" in capsys.readouterr().err
+
+
+# --- radiod discovery without avahi ----------------------------------------
+
+def test_zeroconf_discovery_returns_the_avahi_shape(monkeypatch):
+    import sys as _sys
+    import types
+    import ka9q.discovery as D
+
+    name = "AC0G\\032B1\\032A." + D.KA9Q_CTL_SERVICE
+
+    class _Info:
+        server = "ac0g-b1-a-status.local."
+        port = 5006
+
+        def parsed_addresses(self):
+            return ["239.12.34.56"]
+
+    class _ZC:
+        def get_service_info(self, type_, n, timeout):
+            return _Info()
+
+        def close(self):
+            pass
+
+    def _browser(zc, type_, listener):
+        listener.add_service(zc, type_, name)
+
+    fake = types.SimpleNamespace(Zeroconf=_ZC, ServiceBrowser=_browser)
+    monkeypatch.setitem(_sys.modules, "zeroconf", fake)
+    monkeypatch.setattr(D.time, "sleep", lambda s: None)
+    got = D._discover_radiod_services_zeroconf(timeout=1.0)
+    assert got == [{"name": "AC0G B1 A", "hostname": "ac0g-b1-a-status.local",
+                    "address": "239.12.34.56", "port": 5006}]
+
+
+def test_discovery_uses_zeroconf_when_avahi_browse_is_missing(monkeypatch):
+    import ka9q.discovery as D
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr(D, "_discover_radiod_services_zeroconf",
+                        lambda timeout: [{"name": "z"}])
+    assert D.discover_radiod_services(timeout=1.0) == [{"name": "z"}]

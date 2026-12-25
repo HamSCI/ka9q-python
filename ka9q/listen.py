@@ -425,15 +425,112 @@ def player_hint(output: Optional[str], fmt: str, rate: int, channels: int) -> st
     return f"play with: ... | aplay -q -f {aplay_fmt} -r {rate} -c {channels}"
 
 
-def run_listen(host: str, ssrc: int, *, output: Optional[str] = None,
+# A requested channel's lifetime, in radiod frames (~50 a second): 30 s.
+# listen refreshes it every KEEPALIVE_S, so the channel outlives a slow
+# network but disappears on its own within 30 s if listen dies.
+LIFETIME_FRAMES = 1500
+KEEPALIVE_S = 10.0
+# Lifetime set just before removing a channel: about one second.
+REAP_FRAMES = 50
+
+
+def _read_choice(prompt: str, n: int, tty_path: str = "/dev/tty") -> int:
+    """Ask for a number 1..n on the terminal, even when stdout is a pipe."""
+    try:
+        tin = open(tty_path, "r")
+        tout = open(tty_path, "a")
+    except OSError as exc:
+        raise ListenError("no terminal to choose on; give HOST and --ssrc or "
+                          "--frequency") from exc
+    with tin, tout:
+        while True:
+            tout.write(prompt)
+            tout.flush()
+            line = tin.readline()
+            if not line:
+                raise ListenError("no choice made")
+            line = line.strip()
+            if line.isdigit() and 1 <= int(line) <= n:
+                return int(line) - 1
+
+
+def pick_radiod(err, choose=_read_choice) -> str:
+    """List the radiods announced on the LAN and return the chosen status name."""
+    from .discovery import discover_radiod_services
+    services = [s for s in discover_radiod_services(timeout=6.0) if s.get("hostname")]
+    if not services:
+        raise ListenError("no radiod announced itself on this network "
+                          "(give its status name, e.g. ac0g-b1-a-status.local)")
+    for i, svc in enumerate(services, 1):
+        print(f"{i:3d}  {svc['hostname']:<36} {svc['name']}", file=err)
+    return services[choose("radiod number: ", len(services))]["hostname"]
+
+
+def pick_channel(channels_map: dict, err, choose=_read_choice) -> int:
+    """List a radiod's channels, by frequency, and return the chosen SSRC."""
+    rows = sorted(channels_map.values(), key=lambda c: c.frequency)
+    if not rows:
+        raise ListenError("that radiod announced no channels")
+    for i, c in enumerate(rows, 1):
+        print(f"{i:3d}  {c.frequency / 1e6:12.6f} MHz  {c.preset:<6} "
+              f"{c.sample_rate:>7} Hz  SSRC {c.ssrc}", file=err)
+    return rows[choose("channel number: ", len(rows))].ssrc
+
+
+def client_id() -> str:
+    """This listener's identity, from which ka9q-python derives the
+    multicast group radiod sends its channels to: one group per host, so
+    a requested stream reaches this machine without the rest of radiod's
+    traffic."""
+    import socket
+    return f"ka9q-listen@{socket.gethostname()}"
+
+
+class _Keepalive:
+    """Refreshes a requested channel's lifetime until stopped."""
+
+    def __init__(self, control, ssrc: int, every_s: float = KEEPALIVE_S):
+        self._control, self._ssrc, self._every = control, ssrc, every_s
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="ka9q-listen-keepalive")
+
+    def start(self):
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.wait(self._every):
+            try:
+                self._control.set_channel_lifetime(self._ssrc, LIFETIME_FRAMES)
+            except Exception as exc:  # noqa: BLE001 - keep trying
+                logger.warning("lifetime refresh for SSRC %s failed: %s",
+                               self._ssrc, exc)
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=2.0)
+
+
+def run_listen(host: Optional[str], ssrc: Optional[int] = None, *,
+               frequency: Optional[float] = None, preset: str = "usb",
+               sample_rate: int = 12000,
+               output: Optional[str] = None,
                fmt: str = "s16le", rate: Optional[int] = None,
                gain_db: Optional[float] = None, seconds: Optional[float] = None,
                device=None, playout_s: float = 0.1, quiet: bool = False,
-               interface: Optional[str] = None, err=None) -> int:
-    """``ka9q listen``: play one existing stream until Ctrl-C or ``seconds``."""
+               interface: Optional[str] = None, err=None,
+               choose=_read_choice) -> int:
+    """``ka9q listen``: play one stream until Ctrl-C or ``seconds``.
+
+    With ``frequency``, ask the radiod for a channel of our own (``preset``,
+    ``sample_rate``, radiod's AGC on), sent to this host's own multicast
+    group with a lifetime that a keepalive refreshes; remove it on exit.
+    With ``ssrc``, play a channel that already exists.  With neither, list
+    the radiod's channels and ask.  Without ``host``, list the radiods
+    announced on the LAN and ask.
+    """
     from .control import RadiodControl
     from .discovery import discover_channels
-    from .stream import OpusDecoder, RadiodStream
 
     err = err if err is not None else sys.stderr
 
@@ -441,18 +538,63 @@ def run_listen(host: str, ssrc: int, *, output: Optional[str] = None,
         if not quiet:
             print(msg, file=err, flush=True)
 
-    channels_map = discover_channels(host, listen_duration=2.0, interface=interface)
-    channel = channels_map.get(ssrc)
-    if channel is None:
-        known = ", ".join(str(s) for s in sorted(channels_map)[:12]) or "none"
-        raise ListenError(f"no channel with SSRC {ssrc} on {host} (found: {known})")
+    if host is None:
+        host = pick_radiod(err, choose)
 
-    status = None
+    control = RadiodControl(host, interface=interface, client_id=client_id())
+    keepalive = None
+    owned_ssrc = None
     try:
-        with RadiodControl(host, interface=interface) as control:
+        if frequency is not None:
+            channel = control.ensure_channel(
+                frequency_hz=frequency, preset=preset, sample_rate=sample_rate,
+                agc_enable=1, encoding=int(Encoding.F32LE),
+                lifetime=LIFETIME_FRAMES)
+            ssrc = owned_ssrc = channel.ssrc
+            keepalive = _Keepalive(control, ssrc)
+            keepalive.start()
+            say(f"radiod made SSRC {ssrc} for us, to {channel.multicast_address}; "
+                f"removed when listen ends")
+        else:
+            channels_map = discover_channels(host, listen_duration=2.0,
+                                             interface=interface)
+            if ssrc is None:
+                ssrc = pick_channel(channels_map, err, choose)
+            channel = channels_map.get(ssrc)
+            if channel is None:
+                known = ", ".join(str(s) for s in sorted(channels_map)[:12]) or "none"
+                raise ListenError(f"no channel with SSRC {ssrc} on {host} (found: {known})")
+
+        status = None
+        try:
             status = control.poll_status(ssrc, timeout=2.0)
-    except Exception as exc:  # noqa: BLE001 - discovery alone may do
-        logger.warning("status poll for SSRC %s failed (%s); using discovery", ssrc, exc)
+        except Exception as exc:  # noqa: BLE001 - discovery alone may do
+            logger.warning("status poll for SSRC %s failed (%s); using discovery",
+                           ssrc, exc)
+        return _play(host, ssrc, channel, status, output=output, fmt=fmt,
+                     rate=rate, gain_db=gain_db, seconds=seconds, device=device,
+                     playout_s=playout_s, quiet=quiet, err=err, say=say)
+    finally:
+        if keepalive is not None:
+            keepalive.stop()
+        if owned_ssrc is not None:
+            try:
+                # remove_channel tunes the channel to 0 Hz; radiod reaps it
+                # when its lifetime runs out, and every command reloads that
+                # timer.  Cut the lifetime to ~1 s first, so the 0 Hz channel
+                # goes in about a second instead of lingering for 30.
+                control.set_channel_lifetime(owned_ssrc, REAP_FRAMES)
+                control.remove_channel(owned_ssrc)
+            except Exception as exc:  # noqa: BLE001 - lifetime will reap it
+                logger.warning("could not remove SSRC %s (%s); radiod drops it "
+                               "within 30 s", owned_ssrc, exc)
+        control.close()
+
+
+def _play(host, ssrc, channel, status, *, output, fmt, rate, gain_db, seconds,
+          device, playout_s, quiet, err, say) -> int:
+    from .stream import OpusDecoder, RadiodStream
+
     info = describe_channel(channel, status)
     check_listenable(info)
 
