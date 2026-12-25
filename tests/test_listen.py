@@ -524,3 +524,26 @@ def test_discovery_uses_zeroconf_when_avahi_browse_is_missing(monkeypatch):
     monkeypatch.setattr(D, "_discover_radiod_services_zeroconf",
                         lambda timeout: [{"name": "z"}])
     assert D.discover_radiod_services(timeout=1.0) == [{"name": "z"}]
+
+
+def test_global_interface_flag_reaches_list_query_and_set(monkeypatch):
+    """--interface picks the NIC for multicast on multi-homed hosts (a Mac
+    whose VPN tunnel holds the multicast route).  list, query and set used
+    to ignore it."""
+    import ka9q.cli as cli
+    seen = []
+    monkeypatch.setattr(cli, "discover_channels",
+                        lambda host, listen_duration, interface=None: seen.append(("list", interface)) or {})
+    ctl = MagicMock()
+    ctl.__enter__.return_value = ctl
+    ctl.poll_status.return_value = ChannelStatus(ssrc=1)
+
+    def fake_control(host, interface=None, **k):
+        seen.append(("control", interface))
+        return ctl
+    monkeypatch.setattr(cli, "RadiodControl", fake_control)
+    cli.main(["--interface", "192.168.1.148", "list", "h"])
+    cli.main(["--interface", "192.168.1.148", "query", "h", "--ssrc", "1"])
+    cli.main(["--interface", "192.168.1.148", "set", "h", "--ssrc", "1", "gain", "3"])
+    assert seen == [("list", "192.168.1.148"), ("control", "192.168.1.148"),
+                    ("control", "192.168.1.148")]

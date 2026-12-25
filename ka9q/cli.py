@@ -215,7 +215,8 @@ def _parse_addr(v: str):
 # ---------------------------------------------------------------------------
 
 def cmd_list(args: argparse.Namespace) -> int:
-    channels_map = discover_channels(args.host, listen_duration=args.timeout)
+    channels_map = discover_channels(args.host, listen_duration=args.timeout,
+                                     interface=args.interface)
     channels = list(channels_map.values())
     if args.json:
         print(json.dumps([asdict(c) if is_dataclass(c) else c.__dict__ for c in channels],
@@ -235,7 +236,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_query(args: argparse.Namespace) -> int:
-    with RadiodControl(args.host) as control:
+    with RadiodControl(args.host, interface=args.interface) as control:
         def show(st: ChannelStatus):
             if args.field:
                 v = st.get_field(args.field)
@@ -270,7 +271,7 @@ def cmd_set(args: argparse.Namespace) -> int:
     if verb not in SET_VERBS:
         print(f"Unknown parameter '{verb}'. Known: {', '.join(sorted(SET_VERBS))}", file=sys.stderr)
         return 2
-    with RadiodControl(args.host) as control:
+    with RadiodControl(args.host, interface=args.interface) as control:
         SET_VERBS[verb](control, args.ssrc, args.value)
     return 0
 
