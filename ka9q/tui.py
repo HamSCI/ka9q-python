@@ -11,6 +11,7 @@ Requires: ``pip install textual``.
 from __future__ import annotations
 
 import threading
+import time
 from queue import Queue, Empty
 from typing import Callable, Optional
 
@@ -27,6 +28,8 @@ except ImportError as exc:  # pragma: no cover
     raise ImportError(
         "Textual is required for the ka9q TUI. Install with: pip install textual"
     ) from exc
+
+from rich.markup import escape
 
 from .control import RadiodControl
 from .discovery import (
@@ -114,18 +117,55 @@ class Panel(Static):
         return ""
 
 
+# Items the arrow keys tune, in the order Tab steps through them.  Like
+# ka9q-radio's ``control``: carrier, first LO, filter edges, shift.  Each
+# entry is (label, ``SET_VERBS`` name, ChannelStatus attribute).
+TUNE_ITEMS = (
+    ("Carrier", "frequency", "frequency"),
+    ("First LO", "first-lo", "first_lo"),
+    ("Filter low", "low-edge", "low_edge"),
+    ("Filter high", "high-edge", "high_edge"),
+    ("Shift", "shift", "shift"),
+)
+# Tuning step is 10**step Hz.  control allows 1 mHz .. 1 GHz.
+STEP_MIN, STEP_MAX = -3, 9
+# Seconds after the last arrow press before radiod's status values replace
+# the ones the arrows sent.
+TUNE_SETTLE_S = 1.5
+
+
+def _fmt_step(step: int) -> str:
+    hz = 10.0 ** step
+    if hz >= 1e6:
+        return f"{hz/1e6:g} MHz"
+    if hz >= 1e3:
+        return f"{hz/1e3:g} kHz"
+    return f"{hz:g} Hz"
+
+
 class TuningPanel(Panel):
     title = "Tuning"
 
+    # Set by the app; shown so the arrow keys have a visible target.
+    item: int = 0
+    step: int = 0
+    carrier_locked: bool = False
+    lo_locked: bool = False
+
     def render_status(self, st: ChannelStatus) -> str:
         fe = st.frontend
+        mark = ["▶" if i == self.item else " " for i in range(len(TUNE_ITEMS))]
+        lock = "  (locked)" if self.carrier_locked else ""
+        lo_lock = "  (locked)" if self.lo_locked else ""
         lines = [
-            f"Carrier:   {_fmt_hz(st.frequency)}",
-            f"First LO:  {_fmt_hz(st.first_lo)}  lock={_yn(fe.lock)}",
-            f"Second LO: {_fmt_hz(st.second_lo)}",
-            f"Shift:     {_fmt_hz(st.shift)}",
-            f"Filter:    {_fmt_hz(st.low_edge)} .. {_fmt_hz(st.high_edge)}",
-            f"FE filter: {_fmt_hz(fe.fe_low_edge)} .. {_fmt_hz(fe.fe_high_edge)}",
+            f"{mark[0]}Carrier:   {_fmt_hz(st.frequency)}{lock}",
+            f"{mark[1]}First LO:  {_fmt_hz(st.first_lo)}{lo_lock}",
+            f" Second LO: {_fmt_hz(st.second_lo)}",
+            f"{mark[4]}Shift:     {_fmt_hz(st.shift)}",
+            f"{mark[2]}Filter lo: {_fmt_hz(st.low_edge)}",
+            f"{mark[3]}Filter hi: {_fmt_hz(st.high_edge)}",
+            f" FE filter: {_fmt_hz(fe.fe_low_edge)} .. {_fmt_hz(fe.fe_high_edge)}",
+            f" Step:      {_fmt_step(self.step)}  (←/→ ×10, ↑/↓ tune, Tab item)",
         ]
         return "\n".join(lines)
 
@@ -303,7 +343,9 @@ class PromptModal(ModalScreen[Optional[str]]):
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label(self._prompt)
+            # Prompts carry literal brackets ("[isb pll ...]"); escape them
+            # so Textual does not read them as markup and drop them.
+            yield Label(escape(self._prompt))
             yield Input(value=self._initial, id="modal-input")
 
     def on_mount(self) -> None:
@@ -516,31 +558,62 @@ class Ka9qApp(App):
     }
     """
 
+    # Letters follow ka9q-radio's ncurses ``control`` (control.c
+    # process_keyboard): the same key does the same thing in both.  Keys
+    # control does not use carry the TUI's extra commands: c i d E X J M.
     BINDINGS = [
         Binding("q", "quit", "Quit"),
         Binding("ctrl+c", "quit", "Quit", priority=True, show=False),
         Binding("question_mark,h", "help", "Help"),
-        Binding("f", "prompt('frequency', 'Carrier frequency (Hz)')", "Freq"),
-        Binding("p", "prompt('preset', 'Preset / mode')", "Preset"),
-        Binding("S", "prompt('sample-rate', 'Sample rate (Hz)')", "SR"),
-        Binding("s", "prompt('squelch-open', 'Squelch open (dB)')", "Squelch"),
-        Binding("G", "prompt('rf-gain', 'RF gain (dB)')", "RFgain"),
-        Binding("A", "prompt('rf-atten', 'RF atten (dB)')", "RFatten"),
-        Binding("g", "prompt('gain', 'Linear gain (dB)')", "Gain"),
-        Binding("H", "prompt('headroom', 'Headroom (dB)')", "Head"),
-        Binding("L", "prompt('agc-threshold', 'AGC threshold (dB)')", "AGCthr"),
-        Binding("R", "prompt('agc-recovery', 'AGC recovery (dB/s)')", "AGCrec"),
-        Binding("T", "prompt('agc-hangtime', 'AGC hang time (s)')", "Hang"),
-        Binding("P", "prompt('pll-bw', 'PLL bandwidth (Hz)')", "PLLbw"),
-        Binding("K", "prompt('kaiser-beta', 'Kaiser β')", "β"),
-        Binding("e", "prompt('encoding', 'Encoding (e.g. S16LE, F32LE, OPUS)')", "Enc"),
-        Binding("b", "prompt('opus-bitrate', 'Opus bitrate (bps)')", "Opus"),
+        # --- tuning cursor (control's arrow keys) ---
+        Binding("up", "adjust(1)", "Tune +", show=False, priority=True),
+        Binding("down", "adjust(-1)", "Tune −", show=False, priority=True),
+        Binding("left,backspace", "step(1)", "Step ×10", show=False, priority=True),
+        Binding("right", "step(-1)", "Step ÷10", show=False, priority=True),
+        Binding("tab,pagedown", "item(1)", "Next item", show=False, priority=True),
+        Binding("shift+tab,pageup", "item(-1)", "Prev item", show=False, priority=True),
+        Binding("home", "item_home", "Carrier", show=False, priority=True),
         Binding("l", "toggle_lock", "Lock"),
-        Binding("i", "toggle_isb", "ISB"),
-        Binding("v", "toggle_envelope", "Env"),
-        Binding("x", "toggle_threshold_extend", "ThExt"),
-        Binding("t", "prompt('pl-tone', 'PL tone (Hz, 0 off)')", "PLtone"),
-        Binding("D", "prompt('demod-type', 'Demod type (linear/fm/wfm/spect)')", "Demod"),
+        # --- control's one-letter commands ---
+        Binding("f", "prompt('frequency', 'Carrier frequency (Hz)')", "Freq"),
+        Binding("p,m", "prompt('preset', 'Preset / mode')", "Preset"),
+        Binding("S", "prompt('sample-rate', 'Output sample rate (Hz)')", "SR"),
+        Binding("s", "prompt('squelch-open', 'Squelch SNR (dB)')", "Squelch"),
+        Binding("t", "prompt('lifetime', 'Lifetime (frames, ~50/s)')", "Life", show=False),
+        Binding("T", "prompt('agc-hangtime', 'AGC hang time (s)')", "Hang", show=False),
+        Binding("P", "prompt('pll-bw', 'PLL loop bandwidth (Hz)')", "PLLbw", show=False),
+        Binding("L", "prompt('agc-threshold', 'AGC threshold (dB)')", "AGCthr", show=False),
+        Binding("R", "prompt('agc-recovery', 'AGC recovery rate (dB/s)')", "AGCrec", show=False),
+        Binding("H", "prompt('headroom', 'Headroom (dB)')", "Head", show=False),
+        Binding("G", "prompt('rf-gain', 'RF gain (dB)')", "RFgain", show=False),
+        Binding("A", "prompt('rf-atten', 'RF atten (dB)')", "RFatten", show=False),
+        Binding("g", "prompt('gain', 'Linear gain (dB)')", "Gain"),
+        Binding("a", "prompt('spectrum-avg', 'FFT averaging (frames)')", "Avg", show=False),
+        Binding("b", "prompt('opus-bitrate', 'Opus bitrate (bit/s, 0=auto)')", "Opus", show=False),
+        Binding("x", "toggle_opus_dtx", "DTX", show=False),
+        Binding("B", "prompt('max-delay', 'Packet buffering (blocks, 0-12)')", "Buf", show=False),
+        Binding("C", "prompt('crossover', 'Spectrum crossover (Hz)')", "Xover", show=False),
+        Binding("k,w", "prompt('spectrum-shape', 'Spectrum shape parameter (β/σ)')", "Shape", show=False),
+        Binding("K", "prompt('filter2-beta', 'Filter2 Kaiser β')", "F2β", show=False),
+        Binding("W", "prompt('window', 'FFT window (0=Kaiser 1=rect 2=blackman 3=exact-blackman "
+                "4=gaussian 5=hann 6=hamming 7=blackman-harris 8=HFT95, or a name)')",
+                "Window", show=False),
+        Binding("v", "prompt('spectrum-overlap', 'Spectrum FFT overlap (0-1)')", "Ovlp", show=False),
+        Binding("o", "prompt('options', '[isb pll square stereo mono agc], ! prefix disables')",
+                "Opts"),
+        Binding("O", "prompt('aux-option', 'Aux option bit [0-63], ! disables')", "Aux", show=False),
+        Binding("u", "prompt('status-interval', 'Data channel status rate')", "StRate", show=False),
+        Binding("e", "prompt('encoding', 'Output encoding (S16LE, S16BE, F32LE, F16LE, OPUS…)')", "Enc"),
+        Binding("F", "prompt('filter2', 'Filter2 blocksize (0-10)')", "F2", show=False),
+        Binding("D", "prompt('destination', 'Destination name/address[:port]')", "Dest", show=False),
+        Binding("r", "refresh_rate", "Refresh", show=False),
+        # --- TUI-only, on letters control leaves free ---
+        Binding("c", "prompt('pl-tone', 'CTCSS / PL tone (Hz, 0 off)')", "PL", show=False),
+        Binding("d", "prompt('demod-type', 'Demod type (linear/fm/wfm/spect)')", "Demod", show=False),
+        Binding("i", "toggle_isb", "ISB", show=False),
+        Binding("E", "toggle_envelope", "Env", show=False),
+        Binding("X", "toggle_threshold_extend", "ThExt", show=False),
+        Binding("J", "prompt('kaiser-beta', 'Channel filter Kaiser β')", "β", show=False),
         Binding("M", "repick", "Pick radiod/SSRC"),
     ]
 
@@ -555,6 +628,17 @@ class Ka9qApp(App):
         self._control: Optional[RadiodControl] = None
         self._queue: Queue = Queue()
         self._worker: Optional[_StatusWorker] = None
+        # Tuning cursor, as in control: which item the arrows move, and the
+        # step (10**step Hz).  _tune holds the values the arrows last sent,
+        # so quick key presses add up before radiod's next status arrives.
+        self._item = 0
+        self._step = 3
+        self._carrier_locked = False
+        self._lo_locked = False
+        self._tune: dict = {}
+        self._last_tune_key = 0.0
+        self._poll_period = 1.0
+        self._poll_timer = None
 
     # --- lifecycle -----------------------------------------------------
 
@@ -617,7 +701,7 @@ class Ka9qApp(App):
         self._worker.start()
         if not getattr(self, "_intervals_started", False):
             self.set_interval(0.2, self._drain_queue)
-            self.set_interval(1.0, self._tick_poll)
+            self._poll_timer = self.set_interval(self._poll_period, self._tick_poll)
             self._intervals_started = True
         if self._ssrc:
             self.run_worker(self._initial_poll, thread=True, exclusive=False)
@@ -686,22 +770,110 @@ class Ka9qApp(App):
             self.query_one("#header-line", Static).update(
                 f"radiod: {self._host}   SSRC: {self._ssrc}"
             )
+        # Take radiod's values again once the arrows have been still for
+        # a moment; until then a stale status would undo key presses.
+        if time.monotonic() - self._last_tune_key > TUNE_SETTLE_S:
+            self._tune = {}
         self.status = latest
 
     def watch_status(self, st: Optional[ChannelStatus]) -> None:
+        self._sync_tuning_panel()
         for panel in self.query(Panel):
             panel.update_status(st)
+
+    def _sync_tuning_panel(self) -> None:
+        for tp in self.query(TuningPanel):
+            tp.item = self._item
+            tp.step = self._step
+            tp.carrier_locked = self._carrier_locked
+            tp.lo_locked = self._lo_locked
 
     # --- actions -------------------------------------------------------
 
     def action_help(self) -> None:
         msg = (
-            "Keys: f=freq  p=preset  S=samprate  s=squelch  G=RFgain  A=RFatten\n"
-            "      g=gain  H=headroom  L=AGCthr  R=AGCrec  T=AGChang  P=PLLbw\n"
-            "      K=β  e=encoding  b=Opus-br  l=lock  i=ISB  v=env  x=thExt\n"
-            "      t=PLtone  D=demod  q=quit   ?=this help"
+            "Same letters as ka9q-radio's control:\n"
+            " ↑/↓ tune item  ←/→ step ×10/÷10  Tab/PgDn next item  Home carrier\n"
+            " l lock item  f freq  p/m preset  S samprate  s squelch  t lifetime\n"
+            " T hang  P PLL bw  L AGC thr  R AGC rec  H headroom  G RF gain\n"
+            " A RF atten  g gain  a FFT avg  b Opus br  x Opus DTX  B buffering\n"
+            " C crossover  k/w shape  K filter2 β  W window  v overlap\n"
+            " o options  O aux opt  u status rate  e encoding  F filter2\n"
+            " D destination  r refresh  q quit  ?/h help\n"
+            "TUI only: c PL tone  d demod  i ISB  E envelope  X thresh-ext\n"
+            " J channel β  M pick radiod/SSRC"
         )
         self.push_screen(PromptModal(msg, initial=""))
+
+    # --- tuning cursor ------------------------------------------------
+
+    def action_item(self, delta: int) -> None:
+        self._item = (self._item + delta) % len(TUNE_ITEMS)
+        self._repaint_tuning()
+
+    def action_item_home(self) -> None:
+        self._item = 0
+        self._repaint_tuning()
+
+    def action_step(self, delta: int) -> None:
+        self._step = max(STEP_MIN, min(STEP_MAX, self._step + delta))
+        self._repaint_tuning()
+
+    def action_adjust(self, direction: int) -> None:
+        if not self._ssrc or self.status is None:
+            self.bell()
+            return
+        if (self._item == 0 and self._carrier_locked) or \
+                (self._item == 1 and self._lo_locked):
+            self.bell()
+            return
+        _label, verb, attr = TUNE_ITEMS[self._item]
+        current = self._tune.get(verb, getattr(self.status, attr, None))
+        if current is None:
+            self.bell()
+            return
+        value = current + direction * 10.0 ** self._step
+        # Keep the filter edges from crossing, as control does.
+        if verb == "low-edge" and self.status.high_edge is not None:
+            value = min(value, self._tune.get("high-edge", self.status.high_edge))
+        if verb == "high-edge" and self.status.low_edge is not None:
+            value = max(value, self._tune.get("low-edge", self.status.low_edge))
+        self._tune[verb] = value
+        self._last_tune_key = time.monotonic()
+        self._send(verb, repr(value))
+
+    def _repaint_tuning(self) -> None:
+        self._sync_tuning_panel()
+        for tp in self.query(TuningPanel):
+            tp.update_status(self.status)
+
+    def action_refresh_rate(self) -> None:
+        def _after(value: Optional[str]) -> None:
+            if not value:
+                return
+            try:
+                period = float(value)
+            except ValueError:
+                self.bell()
+                return
+            if not period > 0:
+                self.bell()
+                return
+            self._poll_period = period
+            if self._poll_timer is not None:
+                self._poll_timer.stop()
+                self._poll_timer = self.set_interval(period, self._tick_poll)
+
+        self.push_screen(PromptModal(f"Refresh rate (s), now {self._poll_period:g}"), _after)
+
+    def _send(self, param: str, value: str) -> None:
+        from .cli import SET_VERBS
+        try:
+            SET_VERBS[param](self._control, self._ssrc, value)
+        except Exception as exc:  # noqa: BLE001
+            self.query_one("#header-line", Static).update(
+                f"radiod: {self._host}   SSRC: {self._ssrc}   ERR: {exc}"
+            )
 
     def action_prompt(self, param: str, prompt: str) -> None:
         if not self._ssrc:
@@ -711,16 +883,7 @@ class Ka9qApp(App):
         def _after(value: Optional[str]) -> None:
             if value is None or value == "":
                 return
-            from .cli import SET_VERBS
-            fn = SET_VERBS.get(param)
-            if fn is None:
-                return
-            try:
-                fn(self._control, self._ssrc, value)
-            except Exception as exc:  # noqa: BLE001
-                self.query_one("#header-line", Static).update(
-                    f"radiod: {self._host}   SSRC: {self._ssrc}   ERR: {exc}"
-                )
+            self._send(param, value)
 
         self.push_screen(PromptModal(prompt), _after)
 
@@ -737,7 +900,25 @@ class Ka9qApp(App):
             pass
 
     def action_toggle_lock(self) -> None:
-        self._toggle("lock", self.status.lock if self.status else None)
+        """Lock the item under the tuning cursor, as control's ``l`` does.
+
+        The lock lives in this TUI, as in control, and stops the arrows
+        retuning the carrier or the first LO.  It does not reach radiod:
+        radiod has no handler for the LOCK command (see
+        ``RadiodControl.set_lock``), so the old radiod-side toggle here
+        did nothing.  On other items ``l`` does nothing.
+        """
+        if self._item == 0:
+            self._carrier_locked = not self._carrier_locked
+        elif self._item == 1:
+            self._lo_locked = not self._lo_locked
+        else:
+            self.bell()
+            return
+        self._repaint_tuning()
+
+    def action_toggle_opus_dtx(self) -> None:
+        self._toggle("opus-dtx", self.status.opus.dtx if self.status else None)
 
     def action_toggle_isb(self) -> None:
         self._toggle("isb", self.status.independent_sideband if self.status else None)

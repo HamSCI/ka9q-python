@@ -179,8 +179,10 @@ SET_VERBS = {
     "squelch-close":   lambda c, s, v: c.set_squelch(s, enable=True, close_snr_db=float(v)),
     "snr-squelch":     lambda c, s, v: c.set_squelch(s, enable=_coerce_bool(v)),
     "pll":             lambda c, s, v: c.set_pll(s, enable=_coerce_bool(v)),
-    "pll-bw":          lambda c, s, v: c.set_pll(s, enable=True, bandwidth_hz=float(v)),
-    "pll-square":      lambda c, s, v: c.set_pll(s, enable=True, square=_coerce_bool(v)),
+    # Like control's P key, pll-bw sends the bandwidth alone and leaves
+    # the PLL on or off as it was.
+    "pll-bw":          lambda c, s, v: c.set_pll(s, bandwidth_hz=float(v)),
+    "pll-square":      lambda c, s, v: _set_pll_square(c, s, _coerce_bool(v)),
     "isb":             lambda c, s, v: c.set_independent_sideband(s, _coerce_bool(v)),
     "envelope":        lambda c, s, v: c.set_envelope_detection(s, _coerce_bool(v)),
     "channels":        lambda c, s, v: c.set_output_channels(s, int(v)),
@@ -200,7 +202,68 @@ SET_VERBS = {
     "opus-fec":        lambda c, s, v: c.set_opus_fec(s, int(v)),
     "window":          lambda c, s, v: c.set_spectrum(s, window_type=_coerce_window(v)),
     "destination":     lambda c, s, v: c.set_destination(s, *_parse_addr(v)),
+    # The rest mirror commands of ka9q-radio's ncurses ``control``.
+    "crossover":       lambda c, s, v: c.set_spectrum(s, crossover_hz=float(v)),
+    "spectrum-avg":    lambda c, s, v: c.set_spectrum(s, avg=int(v)),
+    "spectrum-shape":  lambda c, s, v: c.set_spectrum(s, kaiser_beta=float(v)),
+    "spectrum-overlap":lambda c, s, v: c.set_spectrum(s, overlap=float(v)),
+    "filter2":         lambda c, s, v: c.set_filter2(s, blocksize=abs(int(v))),
+    "filter2-beta":    lambda c, s, v: c.set_filter2(s, kaiser_beta=float(v)),
+    "lifetime":        lambda c, s, v: c.set_channel_lifetime(s, int(v)),
+    "options":         lambda c, s, v: _apply_options(c, s, v),
+    "aux-option":      lambda c, s, v: _apply_aux_option(c, s, v),
 }
+
+
+# Keywords of ``control``'s ``o`` command, in the order it tests them.
+# Like ``control``, the first keyword found wins, and a '!' anywhere in
+# the text turns the option off instead of on.
+OPTION_KEYWORDS = ("mono", "stereo", "isb", "pll", "square", "agc")
+
+
+def _apply_options(c, s, v: str) -> None:
+    text = v.lower()
+    enable = "!" not in text
+    for word in OPTION_KEYWORDS:
+        if word in text:
+            break
+    else:
+        raise ValueError(f"no option keyword in {v!r}; "
+                         f"expected one of: {' '.join(OPTION_KEYWORDS)}")
+    if word == "mono":
+        c.set_output_channels(s, 1 if enable else 2)
+    elif word == "stereo":
+        c.set_output_channels(s, 2 if enable else 1)
+    elif word == "isb":
+        c.set_independent_sideband(s, enable)
+    elif word == "pll":
+        c.set_pll(s, enable=enable)
+    elif word == "square":
+        _set_pll_square(c, s, enable)
+    elif word == "agc":
+        c.set_agc(s, enable)
+
+
+def _set_pll_square(c, s, enable: bool) -> None:
+    """Turning square on also turns the PLL on; turning it off leaves the
+    PLL as it was.  ``control`` does the same."""
+    if enable:
+        c.set_pll(s, enable=True, square=True)
+    else:
+        c.set_pll(s, square=False)
+
+
+def _apply_aux_option(c, s, v: str) -> None:
+    """``control``'s ``O`` command: "[!]N" sets (or with '!' clears) bit N, 0-63."""
+    text = v.strip()
+    enable = not text.startswith("!")
+    n = int(text.lstrip("!"), 0)
+    if not 0 <= n < 64:
+        raise ValueError(f"aux option bit must be 0-63, got {n}")
+    if enable:
+        c.set_options(s, set_bits=1 << n)
+    else:
+        c.set_options(s, clear_bits=1 << n)
 
 
 def _parse_addr(v: str):

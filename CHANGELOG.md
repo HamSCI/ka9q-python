@@ -23,6 +23,36 @@ hosts without Avahi (macOS without Homebrew's avahi, Windows). The pieces in `ka
 frames, a playout buffer, automatic gain, sinks) are meant to carry
 over to a multi-stream monitor.
 
+### `ka9q tui` keys now match ka9q-radio's `control`
+
+Every one-letter command of the ncurses `control` now has a TUI key, on
+the same letter: spectrum crossover, averaging, shape, window and
+overlap; filter2 block size and β; packet buffering; option flags and
+aux option bits; status rate; output destination; channel lifetime;
+Opus DTX; and the poll period. The arrow keys tune the carrier, first
+LO, filter edges or shift, with `control`'s step and item keys.
+
+Five letters change meaning to match `control`: `t` (now lifetime), `x`
+(Opus DTX), `v` (spectrum overlap), `D` (destination) and `K` (filter2
+β). Their old commands moved to `c` (PL tone), `X` (threshold
+extension), `E` (envelope), `d` (demod type) and `J` (channel filter β).
+
+`l` used to send radiod a LOCK command, which radiod ignores. It now
+locks the carrier or first LO against the arrow keys inside the TUI, as
+`control` does.
+
+`ka9q set` gains the verbs behind the new keys: `crossover`,
+`spectrum-avg`, `spectrum-shape`, `spectrum-overlap`, `filter2`,
+`filter2-beta`, `lifetime`, `options`, `aux-option`.
+
+### `set_pll` and `set_filter2` send only what you pass
+
+`set_pll(enable=None, bandwidth_hz=None, square=None)`: each argument
+left at None leaves that setting alone. `square=False` now turns the
+squaring loop off; before, it sent nothing. `pll-bw` no longer turns the
+PLL on as a side effect. `set_filter2(blocksize=None, kaiser_beta=None)`
+can now send β alone.
+
 ## 3.32.2 (2026-12-21)
 
 ### Compatible with the rebuilt v3.100 fork of ka9q-radio

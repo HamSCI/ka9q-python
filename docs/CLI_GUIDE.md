@@ -224,19 +224,24 @@ ka9q set HOST --ssrc N PARAM VALUE
 | `kaiser-beta` | `set_kaiser_beta` | `ka9q set HOST --ssrc N kaiser-beta 11` |
 | `shift` | `set_shift_frequency` | `ka9q set HOST --ssrc N shift -700` |
 | `squelch-open` / `squelch-close` | `set_squelch` | `ka9q set HOST --ssrc N squelch-open 8` |
-| `pll` / `pll-bw` / `pll-square` | `set_pll` | `ka9q set HOST --ssrc N pll on` |
+| `pll` / `pll-bw` / `pll-square` | `set_pll` (`pll-bw` leaves the PLL on or off as it was) | `ka9q set HOST --ssrc N pll on` |
 | `isb` / `envelope` | `set_independent_sideband` / `set_envelope_detection` | |
 | `channels` | `set_output_channels` | `ka9q set HOST --ssrc N channels 2` |
 | `encoding` | `set_output_encoding` | `ka9q set HOST --ssrc N encoding S16BE` |
 | `demod-type` | `set_demod_type` | `ka9q set HOST --ssrc N demod-type LINEAR` |
 | `pl-tone` / `threshold-extend` | FM tweaks | |
-| `lock` | `set_lock` | `ka9q set HOST --ssrc N lock on` |
+| `lock` | `set_lock` (radiod ignores it: no LOCK handler) | |
 | `description` | `set_description` | `ka9q set HOST --ssrc N description 'FT8 20m'` |
 | `first-lo` | `set_first_lo` | |
 | `status-interval` / `max-delay` | — | |
 | `opus-bitrate` / `opus-dtx` / `opus-application` / `opus-bandwidth` / `opus-fec` | Opus stream tuning | |
 | `window` | `set_spectrum` (window type) | |
 | `destination` | `set_destination` | `ka9q set HOST --ssrc N destination 239.100.112.152:5004` |
+| `crossover` / `spectrum-avg` / `spectrum-shape` / `spectrum-overlap` | `set_spectrum` | `ka9q set HOST --ssrc N spectrum-overlap 0.5` |
+| `filter2` / `filter2-beta` | `set_filter2` (block size, β; each alone) | `ka9q set HOST --ssrc N filter2 4` |
+| `lifetime` | `set_channel_lifetime` (frames, ~50/s) | `ka9q set HOST --ssrc N lifetime 3000` |
+| `options` | as `control`'s `o`: `mono stereo isb pll square agc`, `!` turns off | `ka9q set HOST --ssrc N options '!agc'` |
+| `aux-option` | `set_options`, one bit 0-63, `!` clears | `ka9q set HOST --ssrc N aux-option 5` |
 
 Full list: `ka9q set --help` shows the current vocabulary.
 
