@@ -660,7 +660,15 @@ def discover_radiod_services(timeout: float = 10.0):
     support sigmond's `[[radiod]] status` schema.  Pre-fix callers
     that read `name` + `address` continue to work unchanged.
     """
+    import shutil
     import subprocess
+
+    # avahi-browse is the Linux tool, and Homebrew carries it for macOS;
+    # Windows has none.  Without it -- or when it finds nothing, as when
+    # avahi-daemon is not running -- python-zeroconf browses the same
+    # announcements, if it is installed.
+    if shutil.which("avahi-browse") is None:
+        return _discover_radiod_services_zeroconf(timeout)
 
     # Use dict to automatically deduplicate by address
     services_dict = {}
@@ -701,5 +709,71 @@ def discover_radiod_services(timeout: float = 10.0):
 
     # Convert dict back to list, sorted by name for consistency
     services = sorted(services_dict.values(), key=lambda x: x['name'])
+    if not services:
+        try:
+            import zeroconf  # type: ignore  # noqa: F401
+        except ImportError:
+            return services
+        return _discover_radiod_services_zeroconf(timeout)
     return services
+
+
+KA9Q_CTL_SERVICE = "_ka9q-ctl._udp.local."
+
+
+def _discover_radiod_services_zeroconf(timeout: float = 10.0, *, wait: float = 3.0):
+    """Browse radiod's mDNS announcements with python-zeroconf.
+
+    Same records and the same result shape as the avahi-browse path in
+    :func:`discover_radiod_services`, for hosts without Avahi (macOS,
+    Windows).  Browses for ``wait`` seconds (capped by ``timeout``), then
+    resolves each service found.  Returns [] with a warning when
+    zeroconf is not installed.
+    """
+    try:
+        from zeroconf import ServiceBrowser, Zeroconf  # type: ignore
+    except ImportError:
+        logger.warning(
+            "no avahi-browse on this host and python-zeroconf is not "
+            "installed: pip install zeroconf (or ka9q-python[listen]) to "
+            "discover radiod services; or give the radiod's status name")
+        return []
+
+    names = set()
+
+    class _Listener:
+        def add_service(self, zc, type_, name):
+            names.add(name)
+
+        def update_service(self, zc, type_, name):
+            names.add(name)
+
+        def remove_service(self, zc, type_, name):
+            pass
+
+    services_dict = {}
+    zc = Zeroconf()
+    try:
+        ServiceBrowser(zc, KA9Q_CTL_SERVICE, _Listener())
+        time.sleep(min(wait, timeout))
+        for name in sorted(names):
+            info = zc.get_service_info(KA9Q_CTL_SERVICE, name,
+                                       timeout=int(1000 * min(2.0, timeout)))
+            if info is None:
+                continue
+            addresses = info.parsed_addresses()
+            address = addresses[0] if addresses else ""
+            label = name[:-len(KA9Q_CTL_SERVICE) - 1] if name.endswith(
+                "." + KA9Q_CTL_SERVICE) else name
+            services_dict[address or name] = {
+                "name": _decode_escape_sequences(label),
+                "hostname": (info.server or "").rstrip("."),
+                "address": address,
+                "port": info.port or 5006,
+            }
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Failed to discover radiod services via zeroconf: {e}")
+    finally:
+        zc.close()
+    return sorted(services_dict.values(), key=lambda x: x["name"])
 

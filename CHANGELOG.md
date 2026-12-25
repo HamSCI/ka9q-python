@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### `ka9q listen`: ask a radiod for a stream, and play it
+
+The first step toward a Python counterpart of ka9q-radio's `monitor`.
+`ka9q listen HOST -f 10M -m am` asks the radiod for a channel of its
+own, sent to this host's multicast group (derived from its client id),
+with a 30 s lifetime it keeps refreshing; on exit it removes the channel
+(Ctrl-C, SIGTERM and SIGHUP all clean up). `--ssrc N` plays an existing
+channel instead. Without `HOST` it lists the radiods announced on the
+LAN; without `-f` or `--ssrc` it lists the radiod's channels. Output goes
+to the sound card, a WAV file, or raw PCM on stdout (`-o`). Its gain defaults to automatic, because fleet
+channels with radiod's AGC off arrive near −100 dBFS, below what a
+16-bit sample can hold. It handles mono, I/Q and WFM stereo as two
+channels, and Opus with the `opus` extra. A new `listen` extra pulls
+`sounddevice`, `soxr` and `zeroconf`.
+
+`discover_radiod_services` falls back to python-zeroconf when
+`avahi-browse` is missing or finds nothing, so radiod discovery works on
+hosts without Avahi (macOS without Homebrew's avahi, Windows). The pieces in `ka9q/listen.py` (decoding to
+frames, a playout buffer, automatic gain, sinks) are meant to carry
+over to a multi-stream monitor.
+
 ## 3.32.2 (2026-12-21)
 
 ### Compatible with the rebuilt v3.100 fork of ka9q-radio
