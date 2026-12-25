@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.33.0 (2026-12-25)
 
 ### `ka9q listen`: ask a radiod for a stream, and play it
 
