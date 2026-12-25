@@ -20,6 +20,7 @@ PARAMETERS:
 - See individual methods for parameter descriptions and valid ranges
 """
 
+import os
 import socket
 import select
 import struct
@@ -909,6 +910,21 @@ _DRAIN_MAX_PACKETS = 50000
 _DRAIN_MAX_SEC = 0.25
 
 
+
+def _env_channel_ttl():
+    """KA9Q_CHANNEL_TTL=0 in a client's environment asks radiod to send every channel
+    this process creates or reuses with TTL 0 (loopback only), so a stream consumed on
+    the radiod host never crosses the network interface. Needs radiod with per-channel
+    OUTPUT_TTL (kfs-dynamic-ttl); older radiods ignore the command. Unset = no change."""
+    v = os.environ.get("KA9Q_CHANNEL_TTL", "").strip()
+    if v == "":
+        return None
+    try:
+        return 1 if int(v) != 0 else 0
+    except ValueError:
+        logger.warning(f"KA9Q_CHANNEL_TTL={v!r} is not an integer; ignored")
+        return None
+
 class RadiodControl:
     """
     Control interface for radiod
@@ -1371,6 +1387,17 @@ class RadiodControl:
             radiod_host=self.status_address,
         )
 
+    def set_output_ttl(self, ssrc: int, ttl: int):
+        """Set one channel's output TTL (0 = loopback only, non-zero = the radiod's network TTL)."""
+        buf = bytearray()
+        buf.append(CMD)
+        encode_int(buf, StatusType.OUTPUT_SSRC, ssrc)
+        encode_int(buf, StatusType.COMMAND_TAG, secrets.randbits(31))
+        encode_int(buf, StatusType.OUTPUT_TTL, 1 if ttl else 0)
+        encode_eol(buf)
+        self.send_command(buf)
+        logger.info(f"Sent OUTPUT_TTL={1 if ttl else 0} for SSRC {ssrc}")
+
     def create_channel(self, frequency_hz: float,
                        preset: str = "iq", sample_rate: Optional[int] = None,
                        agc_enable: int = 0, gain: float = 0.0,
@@ -1645,6 +1672,10 @@ class RadiodControl:
             self._requested_encoding[ssrc] = encoding
             logger.info(f"Sent separate OUTPUT_ENCODING command for SSRC {ssrc}: {encoding}")
         
+        env_ttl = _env_channel_ttl()
+        if env_ttl is not None:
+            self.set_output_ttl(ssrc, env_ttl)
+
         logger.info(f"Channel {ssrc} created and configured")
         return ssrc
     
@@ -2044,6 +2075,9 @@ class RadiodControl:
                                 high_edge=high_edge,
                                 kaiser_beta=kaiser_beta,
                             )
+                        env_ttl = _env_channel_ttl()
+                        if env_ttl is not None:
+                            self.set_output_ttl(ssrc, env_ttl)
                         return existing
                     else:
                         logger.info(
