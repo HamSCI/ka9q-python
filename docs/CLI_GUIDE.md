@@ -9,6 +9,7 @@ ka9q list   HOST                                Discover channels
 ka9q query  HOST [--ssrc N] [--field PATH] [--json] [--watch]
 ka9q set    HOST --ssrc N PARAM VALUE            Change a parameter
 ka9q tui    [HOST] [--ssrc N]                    Launch the Textual TUI
+ka9q listen [HOST] [-f HZ | --ssrc N] [-o DEST]  Play a stream; -f asks radiod for one
 ```
 
 ---
@@ -28,13 +29,15 @@ Installing the package puts `ka9q` on your `$PATH`:
 pip install -e .[dev]          # developer install from source
 pip install ka9q-python        # from PyPI
 pip install ka9q-python[tui]   # pulls textual, enables `ka9q tui`
+pip install ka9q-python[listen]  # sounddevice, soxr, zeroconf: sound card, --rate, discovery without Avahi
+pip install ka9q-python[opus]  # opuslib, to listen to Opus channels
 ```
 
 Verify:
 
 ```
 $ ka9q --help
-usage: ka9q [-h] [--interface INTERFACE] {list,query,set,tui} ...
+usage: ka9q [-h] [--interface INTERFACE] {list,query,set,tui,listen} ...
 ```
 
 ---
@@ -273,6 +276,82 @@ same `discover_radiod_services()` / `discover_channels()` used by
 `ka9q list`. New in v3.9.
 
 Full TUI reference: [TUI_GUIDE.md](TUI_GUIDE.md).
+
+---
+
+## `ka9q listen [HOST]`
+
+Play one radiod stream: the first step toward a Python counterpart of
+ka9q-radio's `monitor` ([`ka9q/listen.py`](../ka9q/listen.py)). It runs
+on any computer on the LAN where radiods run, and does what ka9q-python
+exists for: it sees the radiods announce themselves, then asks one to
+send it the stream it wants.
+
+```
+ka9q listen                                   # choose a radiod, then a channel
+ka9q listen HOST                              # choose from HOST's channels
+ka9q listen HOST -f 10M -m am                 # ask HOST for a channel of our own
+ka9q listen HOST --ssrc N                     # play a channel that already exists
+ka9q listen HOST -f 7.074M -o capture.wav     # to a WAV file instead of the speakers
+ka9q listen HOST --ssrc N -o - | aplay -q -f S16_LE -r 12000 -c 1
+```
+
+**A channel of our own** (`-f`). listen asks the radiod for a channel at
+that frequency, with `-m` (default `usb`) and `--samprate` (default
+12000), radiod's AGC on. radiod sends it to a multicast group that
+ka9q-python derives from this host's client id, so this machine receives
+that stream and nothing else radiod sends. The channel carries a 30 s
+lifetime that listen refreshes every 10 s. On exit (Ctrl-C, a plain
+kill, or a dropped ssh session) listen removes it, and radiod drops it
+within about a second. If listen dies outright, radiod drops the channel
+when its lifetime runs out.
+
+**Choosing.** Without `HOST`, listen lists the radiods announced on the
+network: through `avahi-browse` where it exists (Linux, or Homebrew on
+macOS), otherwise through the `zeroconf` package (in the `listen`
+extra). Without `-f` or `--ssrc`, it lists the radiod's channels by
+frequency. It asks on the terminal, so the choice works with `-o -` too.
+
+| Flag | Meaning |
+|---|---|
+| `-f HZ` | ask for a channel here: `10000000`, `10M`, `10000k` |
+| `-m MODE`, `--samprate HZ` | mode and rate of that channel (default `usb`, 12000) |
+| `--ssrc N` | play this existing channel instead |
+| `-o DEST` | `-` raw PCM on stdout; `FILE.wav` a WAV file; any other path raw PCM. Default: the sound card (needs the `listen` extra) |
+| `--format` | raw PCM format, `s16le` (default) or `f32le` |
+| `--gain DB\|auto` | fixed gain, or `auto` (default) |
+| `--rate HZ` | resample to this rate (needs `soxr`) |
+| `--seconds S` | stop after S seconds (default: until Ctrl-C) |
+| `--device`, `--playout S` | sound device, and the sound card's playout buffer (default 0.1 s) |
+| `-q` | no status line |
+
+With `-o -`, listen prints the matching `aplay` line on stderr. Once a
+second it prints the stream's input level, the gain it applies, and the
+gaps it has filled.
+
+**Why the gain defaults to auto.** Fleet channels often run with
+radiod's AGC off and a fixed gain, so their audio arrives near
+−100 dBFS. That level sits below the smallest step a 16-bit sample can
+hold (about −90 dBFS), and the audio would play or save as silence.
+`auto` aims at −20 dBFS. It cuts at once when a block would clip and
+rises at most 6 dB a second.
+
+**Channels.** Mono audio plays as one channel. A linear-mode stereo
+channel (I/Q) plays as two, I left and Q right, as `monitor` plays it;
+so does WFM stereo. Opus channels need the `opus` extra. Spectrum and
+AX.25 channels carry no audio, and listen refuses them.
+
+**Where it runs.** Each radiod's config sets the multicast TTL for all
+its streams; a client cannot change it. At TTL 1 or more the streams
+reach other machines on the LAN. At TTL 0 they never leave the radiod's
+host, so there listen has to run on that host, with `-o` to a file or a
+pipe (over ssh, for instance). Prefer a wired connection: Wi-Fi often
+loses multicast, and a radiod group shared by many channels can crowd
+the air. A channel requested with `-f` comes on its own group and avoids
+the second problem.
+
+Exit status: 0 when audio arrived, 1 when none did, 2 for an unknown
+SSRC, a refused channel, or a missing extra.
 
 ---
 

@@ -278,7 +278,8 @@ def _parse_addr(v: str):
 # ---------------------------------------------------------------------------
 
 def cmd_list(args: argparse.Namespace) -> int:
-    channels_map = discover_channels(args.host, listen_duration=args.timeout)
+    channels_map = discover_channels(args.host, listen_duration=args.timeout,
+                                     interface=args.interface)
     channels = list(channels_map.values())
     if args.json:
         print(json.dumps([asdict(c) if is_dataclass(c) else c.__dict__ for c in channels],
@@ -298,7 +299,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_query(args: argparse.Namespace) -> int:
-    with RadiodControl(args.host) as control:
+    with RadiodControl(args.host, interface=args.interface) as control:
         def show(st: ChannelStatus):
             if args.field:
                 v = st.get_field(args.field)
@@ -333,7 +334,7 @@ def cmd_set(args: argparse.Namespace) -> int:
     if verb not in SET_VERBS:
         print(f"Unknown parameter '{verb}'. Known: {', '.join(sorted(SET_VERBS))}", file=sys.stderr)
         return 2
-    with RadiodControl(args.host) as control:
+    with RadiodControl(args.host, interface=args.interface) as control:
         SET_VERBS[verb](control, args.ssrc, args.value)
     return 0
 
@@ -345,6 +346,49 @@ def cmd_tui(args: argparse.Namespace) -> int:
         print(f"TUI unavailable: {exc}\nInstall with: pip install ka9q-python[tui]", file=sys.stderr)
         return 2
     return run_tui(args.host, ssrc=args.ssrc, interface=args.interface)
+
+
+def _parse_freq(v: str) -> float:
+    """14074000, 14.074M, 14074k or 14.074e6 -> Hz."""
+    t = v.strip().lower()
+    scale = {"k": 1e3, "m": 1e6, "g": 1e9}.get(t[-1:], None)
+    if scale is not None:
+        return float(t[:-1]) * scale
+    return float(t)
+
+
+def _parse_gain(v: str) -> Optional[float]:
+    return None if v.lower() == "auto" else float(v)
+
+
+def cmd_listen(args: argparse.Namespace) -> int:
+    import signal
+    from .listen import ListenError, run_listen
+
+    def _stop(signum, frame):
+        # A plain kill or a dropped ssh session ends listen like Ctrl-C,
+        # so it still removes the channel it asked radiod for.
+        raise KeyboardInterrupt
+    for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            signal.signal(sig, _stop)
+    try:
+        if args.ssrc is not None and args.frequency is not None:
+            print("ka9q listen: give --ssrc or --frequency, not both", file=sys.stderr)
+            return 2
+        return run_listen(args.host, args.ssrc, frequency=args.frequency,
+                          preset=args.preset, sample_rate=args.samprate,
+                          output=args.output,
+                          fmt=args.format, rate=args.rate, gain_db=args.gain,
+                          seconds=args.seconds,
+                          # sounddevice takes a number as an index, a string as a name
+                          device=int(args.device) if args.device and args.device.isdigit()
+                          else args.device,
+                          playout_s=args.playout, quiet=args.quiet,
+                          interface=args.interface)
+    except (ListenError, RuntimeError) as exc:
+        print(f"ka9q listen: {exc}", file=sys.stderr)
+        return 2
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +430,40 @@ def build_parser() -> argparse.ArgumentParser:
                     help="radiod host (omit to pick from mDNS discovery)")
     pt.add_argument("--ssrc", type=int, help="Focus a specific SSRC at startup")
     pt.set_defaults(func=cmd_tui)
+
+    pn = sub.add_parser(
+        "listen", help="Play a radiod stream (sound card, WAV, or raw PCM)",
+        description="Play one radiod stream through the sound card (or -o). "
+                    "With --frequency, ask the radiod for a channel of our own, "
+                    "sent to this host's multicast group and removed on exit. "
+                    "With --ssrc, play a channel that already exists. With "
+                    "neither, choose from the radiod's channels; without HOST, "
+                    "choose from the radiods announced on the network.")
+    pn.add_argument("host", nargs="?",
+                    help="radiod status name, e.g. ac0g-b1-a-status.local "
+                         "(omit to choose from the radiods announced on the LAN)")
+    pn.add_argument("--ssrc", type=int, help="play this existing stream")
+    pn.add_argument("--frequency", "-f", type=_parse_freq, metavar="HZ",
+                    help="ask for a channel here: 14074000, 14.074M or 14074k")
+    pn.add_argument("--preset", "-m", default="usb",
+                    help="mode of the requested channel (default usb)")
+    pn.add_argument("--samprate", type=int, default=12000,
+                    help="sample rate of the requested channel (default 12000)")
+    pn.add_argument("-o", "--output", metavar="DEST",
+                    help="'-' for raw PCM on stdout, FILE.wav for WAV, any other "
+                         "path for raw PCM (default: sound card)")
+    pn.add_argument("--format", choices=["s16le", "f32le"], default="s16le",
+                    help="raw PCM format for -o (default s16le)")
+    pn.add_argument("--rate", type=int, help="resample to this rate (needs soxr)")
+    pn.add_argument("--gain", type=_parse_gain, default=None, metavar="DB|auto",
+                    help="fixed gain in dB, or 'auto' (the default) to bring "
+                         "the audio to about -20 dBFS")
+    pn.add_argument("--seconds", type=float, help="stop after this many seconds")
+    pn.add_argument("--device", help="sound device name or number (sounddevice)")
+    pn.add_argument("--playout", type=float, default=0.1,
+                    help="sound-card playout buffer in seconds (default 0.1)")
+    pn.add_argument("-q", "--quiet", action="store_true", help="no status line")
+    pn.set_defaults(func=cmd_listen)
 
     return p
 
