@@ -1395,8 +1395,23 @@ class RadiodControl:
         encode_int(buf, StatusType.COMMAND_TAG, secrets.randbits(31))
         encode_int(buf, StatusType.OUTPUT_TTL, 1 if ttl else 0)
         encode_eol(buf)
-        self.send_command(buf)
-        logger.info(f"Sent OUTPUT_TTL={1 if ttl else 0} for SSRC {ssrc}")
+        want = 1 if ttl else 0
+        # radiod drops commands when a channel's 2-deep command queue is full, so
+        # read the TTL back and resend until it sticks.
+        for attempt in range(5):
+            self.send_command(buf)
+            time.sleep(0.2 * (attempt + 1))
+            try:
+                st = self.poll_status(ssrc, timeout=1.0)
+                st = st if isinstance(st, dict) else vars(st)
+                got = st.get("output_ttl")
+            except Exception:
+                got = None
+            if got is not None and (1 if got else 0) == want:
+                logger.info(f"OUTPUT_TTL={want} confirmed for SSRC {ssrc} (attempt {attempt + 1})")
+                return True
+        logger.warning(f"OUTPUT_TTL={want} not confirmed for SSRC {ssrc} after 5 attempts")
+        return False
 
     def create_channel(self, frequency_hz: float,
                        preset: str = "iq", sample_rate: Optional[int] = None,
@@ -1650,6 +1665,11 @@ class RadiodControl:
         if lifetime is not None:
             encode_int(cmdbuffer, StatusType.LIFETIME, int(lifetime))
             logger.info(f"Setting LIFETIME for SSRC {ssrc} to {lifetime} frames")
+        _ttl_in_create = _env_channel_ttl()
+        if _ttl_in_create is not None:
+            # In the creation packet itself: radiod queues only CQLEN=2 commands for a
+            # starting channel, so a separate TTL command after create+encoding is lost.
+            encode_int(cmdbuffer, StatusType.OUTPUT_TTL, _ttl_in_create)
         encode_eol(cmdbuffer)
 
         # Send the main creation packet
