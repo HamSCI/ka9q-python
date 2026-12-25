@@ -168,7 +168,10 @@ class RawSink:
         self.fh.flush()
 
     def close(self) -> None:
-        self.fh.flush()
+        try:
+            self.fh.flush()
+        except (BrokenPipeError, OSError):
+            pass
 
 
 class WavSink:
@@ -314,6 +317,9 @@ class Listener:
         self.resampler = resampler
         self.stats = ListenStats()
         self._lock = threading.Lock()
+        # Set when the sink goes away (a reader closed the pipe): the
+        # stream's thread must not keep failing, and run_listen stops.
+        self.closed = threading.Event()
 
     def _emit(self, frames: np.ndarray) -> None:
         if len(frames) == 0:
@@ -340,13 +346,20 @@ class Listener:
                                            20 * math.log10(peak))
         if self.resampler is not None:
             frames = self.resampler.process(frames)
-        self.sink.write(frames)
+        try:
+            self.sink.write(frames)
+        except (BrokenPipeError, ConnectionResetError):
+            self.closed.set()
 
     def on_samples(self, samples, quality) -> None:
+        if self.closed.is_set():
+            return
         self.stats.gap_events = getattr(quality, "total_gap_events", 0)
         self._emit(to_frames(samples, self.channels))
 
     def on_payloads(self, payloads: List[bytes], quality) -> None:
+        if self.closed.is_set():
+            return
         self.stats.gap_events = getattr(quality, "total_gap_events", 0)
         for p in payloads:
             self.stats.packets += 1
@@ -481,7 +494,10 @@ def run_listen(host: str, ssrc: int, *, output: Optional[str] = None,
     t0 = time.monotonic()
     try:
         while seconds is None or time.monotonic() - t0 < seconds:
-            time.sleep(min(1.0, seconds - (time.monotonic() - t0)) if seconds else 1.0)
+            remaining = seconds - (time.monotonic() - t0) if seconds else 1.0
+            if listener.closed.wait(timeout=max(0.0, min(1.0, remaining))):
+                say("output closed; stopping")
+                break
             if not quiet:
                 extra = ""
                 if isinstance(sink, SoundDeviceSink):
@@ -496,6 +512,13 @@ def run_listen(host: str, ssrc: int, *, output: Optional[str] = None,
         sink.close()
         if tty and not quiet:
             print(file=err)
+        if listener.closed.is_set() and output == "-":
+            # Python flushes stdout again at exit; with the reader gone that
+            # raises.  Point fd 1 at /dev/null so the exit stays quiet.
+            import os
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
     if listener.stats.frames == 0:
         say("no audio arrived: is this host on the stream's multicast network?")
         return 1

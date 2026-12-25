@@ -312,3 +312,38 @@ def test_cli_parses_listen():
                                    "--format", "f32le", "--gain", "-3"])
     assert (a.host, a.ssrc, a.output, a.format, a.gain) == ("hf.local", 5, "-", "f32le", -3.0)
     assert a.func.__name__ == "cmd_listen"
+
+
+def test_a_closed_pipe_stops_listen_instead_of_failing_every_packet():
+    class _Gone:
+        writes = 0
+
+        def write(self, f):
+            _Gone.writes += 1
+            raise BrokenPipeError
+
+        def close(self):
+            pass
+    lis = L.Listener(_Gone(), channels=1, gain_db=0.0)
+    q = SimpleNamespace(total_gap_events=0)
+    for _ in range(5):
+        lis.on_samples(np.zeros(240, dtype=np.float32), q)
+    assert lis.closed.is_set()
+    assert _Gone.writes == 1          # later packets are dropped, not retried
+
+
+def test_run_listen_ends_when_the_reader_goes(monkeypatch, tmp_path):
+    _patch(monkeypatch, {SSRC: _channel()})
+    import time as _time
+
+    class _BrokenFile(io.BytesIO):
+        def write(self, b):
+            raise BrokenPipeError
+    monkeypatch.setattr(L, "open_sink",
+                        lambda *a, **k: L.RawSink(_BrokenFile(), "s16le"))
+    err = io.StringIO()
+    t0 = _time.monotonic()
+    L.run_listen("radiod.local", SSRC, output=str(tmp_path / "p.pcm"),
+                 seconds=30, err=err)
+    assert _time.monotonic() - t0 < 5
+    assert "output closed" in err.getvalue()
