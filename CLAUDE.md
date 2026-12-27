@@ -64,6 +64,8 @@ The library exposes four progressively higher-level abstractions for consuming R
 
 - **`monitor.py`** — `ChannelMonitor` detects radiod restarts and triggers channel recreation callbacks.
 
+- **`audio_monitor.py`**, **`monitor_tui.py`** — `ka9q monitor`: receives many streams and mixes them to one output. It creates and changes no channel. Unrelated to `monitor.py`.
+
 - **`addressing.py`** — Deterministic multicast IP and SSRC generation from frequency/parameters.
 
 - **`utils.py`** — Cross-platform mDNS resolution and multicast socket configuration.

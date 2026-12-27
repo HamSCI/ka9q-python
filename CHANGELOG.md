@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### `ka9q monitor`: hear many streams at once
+
+The counterpart of ka9q-radio's `monitor`. `ka9q monitor HOST` lists
+every channel a radiod has, all muted, and joins a stream's multicast
+group only while something on it plays. `ka9q monitor -I GROUP` joins
+audio groups and plays whatever arrives. Each stream has its own mute,
+volume, pan and playout delay; the screen's keys follow the native
+`monitor`. `-o` writes the mix to a WAV file or a pipe instead. It creates
+and changes no channel. It needs the `listen` extra, and `tui` for the
+screen. New module `ka9q/audio_monitor.py`; `ka9q/monitor.py` remains the
+channel watchdog.
+
 ## 3.33.0 (2026-12-25)
 
 ### `ka9q listen`: ask a radiod for a stream, and play it

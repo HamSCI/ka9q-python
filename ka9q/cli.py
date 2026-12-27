@@ -8,6 +8,7 @@ share one vocabulary:
     ka9q query   HOST --ssrc N [--field path] [--json] [--watch]
     ka9q set     HOST --ssrc N PARAM VALUE         Change a parameter
     ka9q tui     HOST                              Launch the Textual TUI
+    ka9q monitor HOST                              Hear many streams at once, mixed
 
 Every ``set`` verb maps to a :class:`RadiodControl` setter, and every
 ``query --field`` path is one of the dotted paths produced by
@@ -361,17 +362,21 @@ def _parse_gain(v: str) -> Optional[float]:
     return None if v.lower() == "auto" else float(v)
 
 
-def cmd_listen(args: argparse.Namespace) -> int:
+def _stop_like_ctrl_c() -> None:
+    """A plain kill or a dropped ssh session ends the command like Ctrl-C,
+    so listen still removes its channel and a WAV file still gets its header."""
     import signal
-    from .listen import ListenError, run_listen
 
     def _stop(signum, frame):
-        # A plain kill or a dropped ssh session ends listen like Ctrl-C,
-        # so it still removes the channel it asked radiod for.
         raise KeyboardInterrupt
     for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
         if sig is not None:
             signal.signal(sig, _stop)
+
+
+def cmd_listen(args: argparse.Namespace) -> int:
+    from .listen import ListenError, run_listen
+    _stop_like_ctrl_c()
     try:
         if args.ssrc is not None and args.frequency is not None:
             print("ka9q listen: give --ssrc or --frequency, not both", file=sys.stderr)
@@ -388,6 +393,25 @@ def cmd_listen(args: argparse.Namespace) -> int:
                           interface=args.interface)
     except (ListenError, RuntimeError) as exc:
         print(f"ka9q listen: {exc}", file=sys.stderr)
+        return 2
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    from .audio_monitor import run_monitor
+    from .listen import ListenError
+    _stop_like_ctrl_c()
+    try:
+        return run_monitor(
+            args.host, args.input, frequencies=args.play, ssrcs=args.ssrc,
+            play_all=args.all, start_muted=args.muted or None,
+            gain_db=args.gain, playout_s=args.playout, rate=args.rate,
+            device=int(args.device) if args.device and args.device.isdigit()
+            else args.device,
+            output=args.output, fmt=args.format, quiet=args.quiet,
+            seconds=args.seconds, labels_file=args.labels,
+            interface=args.interface)
+    except (ListenError, RuntimeError, OSError) as exc:
+        print(f"ka9q monitor: {exc}", file=sys.stderr)
         return 2
 
 
@@ -464,6 +488,45 @@ def build_parser() -> argparse.ArgumentParser:
                     help="sound-card playout buffer in seconds (default 0.1)")
     pn.add_argument("-q", "--quiet", action="store_true", help="no status line")
     pn.set_defaults(func=cmd_listen)
+
+    pm = sub.add_parser(
+        "monitor", help="Hear many streams at once, mixed",
+        description="Play a radiod's streams together, each with its own mute, "
+                    "volume and pan. With HOST, list every channel, all muted; "
+                    "unmute what you want to hear, and only then does its audio "
+                    "cross the network. With -I, join these audio groups and play "
+                    "whatever arrives. Creates and changes no channel.")
+    pm.add_argument("host", nargs="?",
+                    help="radiod status name (omit, without -I, to choose from "
+                         "the radiods announced on the LAN)")
+    pm.add_argument("-I", "--input", action="append", default=[], metavar="GROUP",
+                    help="audio group to join, ADDRESS or ADDRESS:PORT; repeatable")
+    pm.add_argument("--play", action="append", type=_parse_freq, default=[],
+                    metavar="HZ", help="play only this frequency (14074000, 14.074M); "
+                                       "repeatable")
+    pm.add_argument("--ssrc", action="append", type=int, default=[],
+                    help="play only this stream; repeatable")
+    pm.add_argument("--all", action="store_true", help="play every stream")
+    pm.add_argument("--muted", action="store_true",
+                    help="start with everything muted (always so with HOST)")
+    pm.add_argument("--labels", metavar="FILE",
+                    help="names for frequencies (default "
+                         "/usr/local/share/ka9q-radio/id.txt if present)")
+    pm.add_argument("--gain", type=_parse_gain, default=None, metavar="DB|auto",
+                    help="fixed gain in dB for every stream, or 'auto' (the default) "
+                         "to bring each to about -20 dBFS")
+    pm.add_argument("--playout", type=float, default=0.1,
+                    help="playout buffer per stream in seconds (default 0.1)")
+    pm.add_argument("--rate", type=int, default=48000, help="output rate (default 48000)")
+    pm.add_argument("--device", help="sound device name or number (sounddevice)")
+    pm.add_argument("-o", "--output", metavar="DEST",
+                    help="no screen: '-' for raw stereo PCM on stdout, FILE.wav for "
+                         "WAV, any other path for raw PCM")
+    pm.add_argument("--format", choices=["s16le", "f32le"], default="s16le",
+                    help="raw PCM format for -o (default s16le)")
+    pm.add_argument("--seconds", type=float, help="stop after this many seconds")
+    pm.add_argument("-q", "--quiet", action="store_true", help="no screen, no messages")
+    pm.set_defaults(func=cmd_monitor)
 
     return p
 
