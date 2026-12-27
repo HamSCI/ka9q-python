@@ -103,6 +103,11 @@ class PlayoutBuffer:
     def queued(self) -> int:
         return self._count
 
+    @property
+    def primed(self) -> bool:
+        """True once enough audio has arrived for :meth:`read` to play it."""
+        return self._primed
+
     def write(self, frames: np.ndarray) -> None:
         frames = np.asarray(frames, dtype=np.float32).reshape(-1, self.channels)
         with self._lock:

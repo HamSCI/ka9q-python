@@ -10,6 +10,7 @@ ka9q query  HOST [--ssrc N] [--field PATH] [--json] [--watch]
 ka9q set    HOST --ssrc N PARAM VALUE            Change a parameter
 ka9q tui    [HOST] [--ssrc N]                    Launch the Textual TUI
 ka9q listen [HOST] [-f HZ | --ssrc N] [-o DEST]  Play a stream; -f asks radiod for one
+ka9q monitor [HOST] [-I GROUP]... [--play HZ]    Hear many streams at once, mixed
 ```
 
 ---
@@ -37,7 +38,7 @@ Verify:
 
 ```
 $ ka9q --help
-usage: ka9q [-h] [--interface INTERFACE] {list,query,set,tui,listen} ...
+usage: ka9q [-h] [--interface INTERFACE] {list,query,set,tui,listen,monitor} ...
 ```
 
 ---
@@ -370,3 +371,80 @@ SSRC, a refused channel, or a missing extra.
 - [RECIPES.md](RECIPES.md) — task-oriented patterns
 - [TUI_GUIDE.md](TUI_GUIDE.md) — interactive panel view
 - [API_REFERENCE.md](API_REFERENCE.md) — programmatic equivalents
+
+---
+
+## `ka9q monitor [HOST]`
+
+Hear many streams at once, each with its own mute, volume and pan: the
+counterpart of ka9q-radio's `monitor`
+([`ka9q/audio_monitor.py`](../ka9q/audio_monitor.py)). It creates and
+changes no channel. To have a radiod make you a new channel, use
+`ka9q listen -f`.
+
+```bash
+ka9q monitor HOST                             # every channel HOST has, all muted
+ka9q monitor HOST --play 10M --play 14.074M   # start with these two playing
+ka9q monitor -I 239.153.29.6                  # play whatever this audio group carries
+ka9q monitor HOST --play 10M -o wwv.wav --seconds 60    # no screen, to a file
+ka9q monitor HOST --all -o - | aplay -q -f S16_LE -r 48000 -c 2
+```
+
+It needs the `listen` extra, and `tui` for the screen:
+`pip install 'ka9q-python[listen,tui]'`. Opus streams need `opus`.
+
+**By radiod** (`HOST`). Every few seconds the monitor asks the radiod to
+describe its channels, as ka9q-radio's `control` does to list them. The
+list starts muted, and the monitor joins a stream's multicast group only
+while something on that group plays. For instance, muting the last
+playing stream in a group stops that group's traffic to your computer.
+Streams that share a group arrive together.
+
+**By group** (`-I`, repeatable). The monitor joins these audio groups and
+plays everything that arrives, as the native `monitor` does. It sends
+nothing. `--muted` starts them silent.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| up, down, home, end | choose a stream |
+| space, enter | play or mute it |
+| `m` / `u`, `M` / `U` | mute / play this one, or all |
+| `-` / `+` | volume, 1 dB |
+| left, right | pan |
+| shift+left, shift+right | playout delay, 10 ms |
+| `r` / `R` | restart this buffer, or all |
+| `d` | forget the stream (it returns if radiod still sends it) |
+| `A` | new streams start muted, on or off |
+| `s` / `S`, `t` / `T`, `f` | sort by latest audio, most audio (capital: keep sorting), frequency |
+| `h`, `Q` | help, quit |
+
+The letters match the native `monitor` wherever both have the command,
+except that `q` also quits.
+
+### Options
+
+| Option | Meaning |
+|---|---|
+| `--play HZ`, `--ssrc N` | play only these; repeatable |
+| `--all` | play every stream |
+| `--labels FILE` | names for frequencies: ka9q-radio's `id.txt` lines (`146.970M Name`) or `131.550 MHz = Name`. Default: `/usr/local/share/ka9q-radio/id.txt`, if present |
+| `--gain DB\|auto` | `auto` (the default) brings each stream to about -20 dBFS |
+| `--playout S` | playout buffer per stream; default 0.1 |
+| `--rate HZ` | output rate; default 48000 |
+| `-o DEST`, `--format` | as for `listen`, always two channels; no screen |
+| `-q` | no screen; play to the sound card |
+
+### Limits
+
+- A radiod that keeps its streams on its own host (TTL 0) can be heard
+  only there.
+- Wide I/Q streams play as they are, I left and Q right, which sounds
+  like noise. Fifty-six streams at once, some 277 kHz wide, took about
+  one core of a desktop PC.
+- Not here yet: the native `monitor`'s CTCSS notch, voting, and repeater
+  database.
+- For a web browser, see Phil Karn's
+  [web-monitor](https://github.com/ka9q/web-monitor), which carries Opus
+  streams over WebRTC.
