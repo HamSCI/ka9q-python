@@ -116,3 +116,30 @@ def test_iq_smoking_gun_bit_pattern():
     # signal.
     as_f32le = np.frombuffer(payload, dtype='<f4')[0]
     assert as_f32le > 1e34, "sanity check: bug fingerprint matches"
+
+
+@pytest.mark.parametrize("encoding", [0, 4])
+def test_iq_f32le_is_taken_from_the_payload_without_a_copy(encoding):
+    """Little-endian float32 I/Q is complex64 as it stands, NaN and all."""
+    rng = np.random.default_rng(1)
+    raw = rng.standard_normal(360).astype('<f4')
+    raw[7] = np.nan
+    payload = raw.tobytes()
+    samples = parse_rtp_samples(payload, encoding=encoding, is_iq=True)
+    assert samples.dtype == np.complex64 and samples.shape == (180,)
+    assert samples.tobytes() == payload
+    assert not samples.flags.owndata
+
+
+def test_iq_f32le_half_a_sample_is_refused():
+    assert parse_rtp_samples(b"\0" * 12, encoding=4, is_iq=True) is None
+
+
+def test_a_delivery_of_one_packet_is_still_the_clients_own_array():
+    """The parsed packet is a read-only view; what a callback gets is not."""
+    from ka9q.resequencer import materialize
+    samples = parse_rtp_samples(np.ones(8, '<f4').tobytes(), encoding=4, is_iq=True)
+    out = materialize([samples])
+    assert out.flags.writeable and out.dtype == np.complex64
+    out *= 2
+    assert samples[0] == 1 + 1j
