@@ -33,6 +33,12 @@ _GENERIC_ARCH = ("x86_64", "i386", "i486", "i586", "i686", "aarch64",
 _TIMESPEC_FORMATS = {16: "=qq", 8: "=ii"}
 _ANCBUF = socket.CMSG_SPACE(16) if hasattr(socket, "CMSG_SPACE") else 0
 
+# The largest UDP datagram there can be.  radiod fills a packet up to the
+# interface's MTU, which on loopback (channels with ttl = 0) is 64 KiB, and
+# the kernel silently cuts a datagram to the size of the read: read less
+# than this and a high-rate channel arrives damaged or not at all.
+MAX_DATAGRAM = 65535
+
 
 def enable_rx_timestamps(sock: socket.socket) -> bool:
     """Ask the kernel to stamp every datagram this socket receives.
