@@ -21,3 +21,11 @@ class DiscoveryError(Ka9qError):
 class ValidationError(Ka9qError):
     """Invalid parameter or configuration"""
     pass
+
+class SettingsRefusedError(CommandError):
+    """radiod's status shows other values than the ones requested"""
+
+    def __init__(self, confirmation):
+        self.confirmation = confirmation
+        super().__init__(f"SSRC {confirmation.ssrc}: " +
+                         "; ".join(str(r) for r in confirmation.refused))

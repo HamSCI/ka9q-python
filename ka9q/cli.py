@@ -336,8 +336,11 @@ def cmd_set(args: argparse.Namespace) -> int:
         print(f"Unknown parameter '{verb}'. Known: {', '.join(sorted(SET_VERBS))}", file=sys.stderr)
         return 2
     with RadiodControl(args.host, interface=args.interface) as control:
-        SET_VERBS[verb](control, args.ssrc, args.value)
-    return 0
+        result = SET_VERBS[verb](control, args.ssrc, args.value)
+        refused = getattr(result, "refused", ())
+        for r in refused:
+            print(f"radiod did not honor {r}", file=sys.stderr)
+    return 1 if refused else 0
 
 
 def cmd_tui(args: argparse.Namespace) -> int:

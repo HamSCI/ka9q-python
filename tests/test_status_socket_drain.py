@@ -125,7 +125,7 @@ def test_cached_accessor_is_retired():
 
 
 def test_every_exchange_closes_its_socket():
-    """tune, poll_status and listen_status must each close what they open.
+    """_exchange, tune, poll_status and listen_status must each close what they open.
 
     Asserted against the source rather than by driving a live radiod: the
     property is structural -- a socket created per exchange and closed in a
@@ -138,7 +138,8 @@ def test_every_exchange_closes_its_socket():
     src = inspect.getsource(mod)
     opens = src.count("self._setup_status_listener()")
     closes = src.count("status_sock.close()")
-    assert opens == 3, f"expected tune/poll_status/listen_status, found {opens}"
+    assert opens == 4, (
+        f"expected _exchange/tune/poll_status/listen_status, found {opens}")
     assert closes >= opens, f"{opens} sockets opened, only {closes} closed"
 
 

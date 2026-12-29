@@ -28,3 +28,11 @@ def radiod_address(request):
         or os.environ.get("RADIOD_ADDRESS")
         or "bee1-status.local"
     )
+
+
+@pytest.fixture(autouse=True)
+def _send_without_confirming(monkeypatch):
+    """No radiod answers in a unit test, so do not wait for its reply.
+    tests/test_confirm.py has one that does, and passes confirm=True."""
+    from ka9q.control import RadiodControl
+    monkeypatch.setattr(RadiodControl, "CONFIRM", False)

@@ -108,6 +108,11 @@ class ChannelInfo:
     demod_type: Optional[int] = None
     output_channels: Optional[int] = None
 
+    # What ensure_channel() asked for and radiod did not honor: a tuple of
+    # ka9q.confirm.Refused.  Empty when everything was honored, and on a
+    # channel that did not come from ensure_channel().
+    refused: tuple = ()
+
     def __post_init__(self):
         # Seed the atomic-pair snapshot from the constructor args if both
         # were provided.  Lets ``get_anchor`` return the construction-time
