@@ -54,7 +54,7 @@ import numpy as np
 
 from ._delivery import DeliveryAssembler
 from ._ratelog import ErrorRateLimiter
-from ._rxstamp import enable_rx_timestamps, recv_stamped
+from ._rxstamp import MAX_DATAGRAM, enable_rx_timestamps, recv_stamped
 from .discovery import ChannelInfo
 from .resequencer import PacketResequencer, RTPPacket
 from .rtp_recorder import RTPHeader, parse_rtp_header, rtp_to_utc
@@ -586,7 +586,7 @@ class MultiStream:
     def _receive_loop(self) -> None:
         while self._running:
             try:
-                data, arrival = recv_stamped(self._socket, 8192,
+                data, arrival = recv_stamped(self._socket, MAX_DATAGRAM,
                                              self._rx_stamped)
             except socket.timeout:
                 self._apply_pending_restores()

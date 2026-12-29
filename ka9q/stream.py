@@ -41,7 +41,7 @@ from .types import DemodType
 from ._delivery import DeliveryAssembler
 from ._multicast import join_multicast_all_interfaces
 from ._ratelog import ErrorRateLimiter
-from ._rxstamp import enable_rx_timestamps, recv_stamped
+from ._rxstamp import MAX_DATAGRAM, enable_rx_timestamps, recv_stamped
 from .discovery import ChannelInfo
 from .rtp_recorder import RTPHeader, parse_rtp_header, rtp_to_utc
 from .resequencer import PacketResequencer, RTPPacket
@@ -605,7 +605,7 @@ class RadiodStream:
                     self._consecutive_errors = 0
                 
                 # Receive packet
-                data, arrival = recv_stamped(self._socket, 8192,
+                data, arrival = recv_stamped(self._socket, MAX_DATAGRAM,
                                              self._rx_stamped)
                 self._process_packet(data, arrival)
                 self._consecutive_errors = 0  # Reset on successful receive

@@ -22,6 +22,7 @@ from typing import Optional, Callable, NamedTuple, Dict, Any
 from dataclasses import dataclass
 import threading
 
+from ._rxstamp import MAX_DATAGRAM
 from .discovery import ChannelInfo
 
 logger = logging.getLogger(__name__)
@@ -474,7 +475,7 @@ class RTPRecorder:
                     self._reconnect_backoff = 1.0  # Reset backoff on success
                     self._consecutive_errors = 0
                 
-                data, addr = self.socket.recvfrom(8192)
+                data, addr = self.socket.recvfrom(MAX_DATAGRAM)
                 
                 self.metrics.packets_received += 1
                 self.metrics.bytes_received += len(data)
