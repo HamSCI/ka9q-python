@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Read packets of any size
+
+`RadiodStream`, `MultiStream` and `RTPRecorder` read at most 8192 bytes of
+each datagram, and the kernel silently drops the rest. radiod kept PCM
+packets to 1440 bytes until ka9q-radio 7308436e, which fills them to the
+interface's MTU: up to 64 KiB on loopback, where channels with ttl = 0 go.
+A 120 kHz F32 I/Q channel then sends 19,200 bytes every 20 ms, of which
+these classes delivered nothing. They now read the largest datagram UDP
+allows. Install this before a radiod with that commit.
+
 ### `ka9q monitor`: hear many streams at once
 
 The counterpart of ka9q-radio's `monitor`. `ka9q monitor HOST` lists
