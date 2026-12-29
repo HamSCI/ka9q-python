@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### F32 IQ packets are no longer copied on the way in
+
+`parse_rtp_samples` built four temporary arrays per packet to turn
+interleaved little-endian float32 I/Q into complex64, which it already is.
+It now returns a read-only view of the payload. Samples delivered to a
+callback are still a new, writable array; only code that calls
+`parse_rtp_samples` itself and writes into the result must copy first.
+
 ### Read packets of any size
 
 `RadiodStream`, `MultiStream` and `RTPRecorder` read at most 8192 bytes of

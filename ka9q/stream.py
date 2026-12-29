@@ -129,6 +129,13 @@ def parse_rtp_samples(
         or None on error.
     """
     try:
+        if is_iq and encoding in (Encoding.NO_ENCODING, Encoding.F32LE):
+            # Interleaved little-endian float32 I/Q is complex64 already: a
+            # read-only view, no copy.  Deliveries concatenate into new arrays.
+            if len(payload) % 8:
+                logger.warning(f"Odd-length IQ payload: {len(payload)} bytes")
+                return None
+            return np.frombuffer(payload, dtype='<c8')
         floats = _decode_to_float32(payload, encoding, is_iq=is_iq)
         if floats is None:
             return None
