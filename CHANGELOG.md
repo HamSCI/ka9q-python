@@ -32,6 +32,39 @@ and changes no channel. It needs the `listen` extra, and `tui` for the
 screen. New module `ka9q/audio_monitor.py`; `ka9q/monitor.py` remains the
 channel watchdog.
 
+### Every requested setting is checked against radiod's status
+
+radiod never reports an error for a setting it will not take: it keeps the
+old value, or clips or rounds the new one (Phil Karn, ka9q-radio PR 377).
+Until now `ensure_channel()` checked the frequency, rate, preset and
+encoding, `tune()` waited for the reply without reading it, and the
+`set_*()` methods checked nothing.
+
+Now `create_channel()`, `ensure_channel()`, `tune()` and the `set_*()`
+methods compare what they asked for with the status that answers. A setting
+that did not take is sent again, in case radiod dropped the command from its
+two-deep queue; one that still differs is logged as an error. This covers
+F16 on a radiod built without it, refused rates, clipped filter edges, gain,
+AGC, destination, lifetime, squelch, PLL, Opus and spectrum settings.
+
+- `ChannelInfo.refused` lists what `ensure_channel()` did not get, and a
+  refused encoding no longer costs the whole `timeout`.
+- The `set_*()` methods return a `Confirmation` (`ok`, `refused`,
+  `unreported`), or None when radiod did not answer. They now wait for the
+  reply, normally one radiod block.
+- `RadiodControl.confirm_channel(ssrc, strict=True)` checks everything
+  requested so far and raises `SettingsRefusedError`.
+- `RadiodControl(..., confirm=False)` only sends, as before. `ka9q tui`
+  uses it. `ka9q set` prints a refusal and exits 1.
+- `create_channel(agc_enable=1)` now leaves the AGC on. The GAIN it sends
+  after AGC_ENABLE used to turn it off again.
+- `ensure_channel()` corrects the gain and AGC of a channel it reuses.
+
+- `set_opus_dtx()` works; it raised NameError.
+
+Not covered: `set_sweep()`, `set_pilot()` and `set_options()`, and the
+keepalive `set_channel_lifetime()`.
+
 ## 3.33.0 (2026-12-25)
 
 ### `ka9q listen`: ask a radiod for a stream, and play it

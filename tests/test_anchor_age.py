@@ -93,4 +93,5 @@ def test_discovery_and_poll_stamp_what_they_decode(clock):
 
 def test_age_is_not_a_constructor_field():
     """Positional construction in five downstream repos must not shift."""
-    assert [f.name for f in dataclasses.fields(ChannelInfo)][-1] == "output_channels"
+    assert [f.name for f in dataclasses.fields(ChannelInfo)][-2:] == [
+        "output_channels", "refused"]

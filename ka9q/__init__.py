@@ -87,7 +87,9 @@ from .status import (
     OpusStatus,
     decode_status_packet,
 )
-from .exceptions import Ka9qError, ConnectionError, CommandError, ValidationError
+from .exceptions import (
+    Ka9qError, ConnectionError, CommandError, SettingsRefusedError, ValidationError)
+from .confirm import Confirmation, Refused
 from .rtp_recorder import (
     RTPRecorder,
     RecorderState,
@@ -163,6 +165,9 @@ __all__ = [
     'Ka9qError',
     'ConnectionError',
     'CommandError',
+    'SettingsRefusedError',
+    'Confirmation',
+    'Refused',
     'ValidationError',
     
     # Low-level RTP (packet-oriented)

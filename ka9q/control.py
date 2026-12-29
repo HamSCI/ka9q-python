@@ -37,7 +37,9 @@ from typing import Optional, Dict, Union
 from ._multicast import is_foreign_status
 from .types import StatusType, CMD, Encoding, DemodType
 from .discovery import discover_channels
-from .exceptions import ConnectionError, CommandError, ValidationError
+from .confirm import Confirmation, compare, names, requested, tag_and_ssrc
+from .exceptions import (
+    ConnectionError, CommandError, SettingsRefusedError, ValidationError)
 from .utils import resolve_multicast_address
 
 logger = logging.getLogger(__name__)
@@ -937,9 +939,17 @@ class RadiodControl:
     # to report the requested OUTPUT_ENCODING.
     _ENCODING_SETTLE_POLL_S = 0.1
 
+    #: Check every setting against radiod's reply (constructor: confirm=).
+    CONFIRM = True
+    #: How long to wait for that reply, and how often to send a setting that
+    #: did not take before calling it refused.
+    _CONFIRM_TIMEOUT_S = 2.0
+    _CONFIRM_ATTEMPTS = 3
+
     def __init__(self, status_address: str, max_commands_per_sec: int = 100,
                  interface: Optional[str] = None,
-                 client_id: Optional[str] = None):
+                 client_id: Optional[str] = None,
+                 confirm: Optional[bool] = None):
         """
         Initialize radiod control
 
@@ -971,7 +981,13 @@ class RadiodControl:
                       group from it whenever destination= is omitted;
                       passing destination= explicitly is the legacy path
                       (audit finding F5).
+            confirm: Wait for radiod's reply to each setting and check that
+                      it was honored (see :py:meth:`confirm_channel`).
+                      ``None`` (default) means yes.  ``False`` only sends,
+                      for a user interface that shows live status anyway.
         """
+        if confirm is not None:
+            self.CONFIRM = confirm
         self.status_address = status_address
         self.interface = interface
         self.client_id = client_id
@@ -986,6 +1002,11 @@ class RadiodControl:
         # create_channel), which makes the grant easy to drop and impossible to
         # notice; HamSCI/ka9q-python#3.
         self._requested_encoding: Dict[int, int] = {}
+
+        # Every checkable setting requested per SSRC, {StatusType: raw value},
+        # and what radiod last said about them.  See confirm_channel().
+        self._requested: Dict[int, Dict[int, bytes]] = {}
+        self._confirmations: Dict[int, Confirmation] = {}
 
         # Optional continuous STATUS listener (live timing anchor refresh).
         # Lazily created by start_status_listener(); see ka9q.status_listener.
@@ -1137,6 +1158,7 @@ class RadiodControl:
                     sent = self.socket.sendto(bytes(cmdbuffer), self.dest_addr)
                     logger.debug(f"Command sent successfully (attempt {attempt + 1})")
                     self.metrics.commands_sent += 1
+                    self._remember_request(cmdbuffer)
                     return sent
                     
                 except socket.error as e:
@@ -1164,6 +1186,163 @@ class RadiodControl:
             if last_error:
                 raise CommandError(f"Failed to send command after {max_retries} attempts: {last_error}") from last_error
     
+    def _remember_request(self, cmdbuffer) -> None:
+        """Keep the settings of a command that was sent, for confirm_channel()."""
+        if not self.CONFIRM:
+            return
+        _tag, ssrc = tag_and_ssrc(cmdbuffer)
+        want = requested(cmdbuffer)
+        if not ssrc or not want:
+            return
+        if StatusType.RADIO_FREQUENCY in want and not any(want[StatusType.RADIO_FREQUENCY]):
+            self._requested.pop(ssrc, None)         # frequency 0: channel removed
+            self._confirmations.pop(ssrc, None)
+            return
+        known = self._requested.get(ssrc, {})
+        if StatusType.PRESET in want:
+            # a preset resets the rest of the channel
+            keep = (StatusType.RADIO_FREQUENCY, StatusType.OUTPUT_DATA_DEST_SOCKET,
+                    StatusType.OUTPUT_TTL, StatusType.LIFETIME)
+            known = {t: v for t, v in known.items() if t in keep}
+        elif StatusType.GAIN in want:
+            known = {t: v for t, v in known.items()
+                     if t != StatusType.AGC_ENABLE}  # a fixed gain ends the AGC
+        elif StatusType.AGC_ENABLE in want:
+            known = {t: v for t, v in known.items() if t != StatusType.GAIN}
+        self._requested[ssrc] = {**known, **want}
+
+    def _exchange(self, cmdbuffer, timeout: Optional[float] = None) -> Optional[bytes]:
+        """Send a command and return the status packet that answers it.
+
+        The answer is the one that echoes the command's tag.  The command is
+        repeated until it comes, because radiod drops commands to a channel
+        whose two-deep queue is full.  None when nothing comes in time.
+        """
+        want = tag_and_ssrc(cmdbuffer)
+        timeout = self._CONFIRM_TIMEOUT_S if timeout is None else timeout
+        # One socket per exchange (see poll_status for why).
+        status_sock = self._setup_status_listener()
+        try:
+            self._drain_status_socket(status_sock)
+            deadline = time.monotonic() + timeout
+            retry, next_send = 0.25, 0.0
+            while (now := time.monotonic()) < deadline:
+                if now >= next_send:
+                    self.send_command(cmdbuffer)
+                    next_send = now + retry
+                    retry = min(retry * 2, 1.0)
+                try:
+                    buf = status_sock.recv(65536)          # 0.1 s socket timeout
+                except (socket.timeout, BlockingIOError):
+                    continue
+                if buf and buf[0] == 0 and tag_and_ssrc(buf) == want:
+                    return buf
+            return None
+        finally:
+            try:
+                status_sock.close()
+            except OSError:
+                pass
+
+    def confirm_channel(self, ssrc: int, timeout: Optional[float] = None,
+                        strict: bool = False,
+                        _want: Optional[Dict[int, bytes]] = None) -> Confirmation:
+        """Check every setting requested for a channel against radiod's status.
+
+        radiod never reports an error for a setting it will not take.  It
+        keeps the old value, or clips or rounds the new one, and its status
+        shows the result (Phil Karn, ka9q-radio PR 377).  So this asks for
+        the channel's status and compares it with everything this object has
+        requested for the channel.  A setting that differs is sent again, in
+        case radiod dropped the command; one that still differs is refused.
+
+        create_channel(), ensure_channel(), tune() and the set_*() methods do
+        this themselves and log each refusal as an error.  Call this to check
+        a channel again later, or for the details.
+
+        Args:
+            ssrc: SSRC of the channel.
+            timeout: Seconds to wait for each reply (default 2).
+            strict: Raise SettingsRefusedError if anything was refused.
+
+        Returns:
+            Confirmation: ``ok``, the ``refused`` settings with the requested
+            and reported values, and those radiod's status did not mention.
+
+        Raises:
+            TimeoutError: radiod did not answer.
+            SettingsRefusedError: strict is True and a setting was refused.
+        """
+        _validate_ssrc(ssrc)
+        want = dict(self._requested.get(ssrc, {}) if _want is None else _want)
+        result = Confirmation(ssrc)
+        send: Dict[int, bytes] = {}                 # first only ask
+        for _ in range(self._CONFIRM_ATTEMPTS if want else 0):
+            cmd = bytearray([CMD])
+            encode_int(cmd, StatusType.OUTPUT_SSRC, ssrc)
+            encode_int(cmd, StatusType.COMMAND_TAG, secrets.randbits(31))
+            for t, raw in send.items():
+                cmd.append(t)
+                cmd.append(len(raw))                # all are short
+                cmd.extend(raw)
+            encode_eol(cmd)
+            status = self._exchange(cmd, timeout)
+            if status is None:
+                raise TimeoutError(
+                    f"No status response received for SSRC {ssrc}; "
+                    f"its settings are not confirmed")
+            result = compare(ssrc, want, status)
+            if result.ok:
+                break
+            send = {r.type: want[r.type] for r in result.refused}
+        if want:
+            self._note_confirmation(result, whole=_want is None)
+        if strict and not result.ok:
+            raise SettingsRefusedError(result)
+        return result
+
+    def _note_confirmation(self, result: Confirmation, whole: bool) -> None:
+        if whole:
+            self._confirmations[result.ssrc] = result
+        for r in result.refused:
+            logger.error("SSRC %s: radiod did not honor %s", result.ssrc, r)
+        if result.unreported:
+            logger.info("SSRC %s: radiod does not report %s", result.ssrc,
+                        ", ".join(result.unreported))
+
+    def _confirm_or_warn(self, ssrc: int, **kw) -> Optional[Confirmation]:
+        """confirm_channel() for use inside other calls: silence only warns."""
+        if not self.CONFIRM:
+            return None
+        if not kw:
+            self._confirmations.pop(ssrc, None)     # an old one proves nothing
+        try:
+            return self.confirm_channel(ssrc, **kw)
+        except TimeoutError as exc:
+            logger.warning("%s", exc)
+            return None
+
+    def _send_and_confirm(self, cmdbuffer) -> Optional[Confirmation]:
+        """Send one settings command and check that radiod honored it.
+
+        Returns None when there was nothing to check or no answer.
+        """
+        _tag, ssrc = tag_and_ssrc(cmdbuffer)
+        want = requested(cmdbuffer)
+        if not self.CONFIRM or not ssrc or not want:
+            self.send_command(cmdbuffer)
+            return None
+        status = self._exchange(cmdbuffer)
+        if status is None:
+            logger.warning("No status response received for SSRC %s; %s not confirmed",
+                           ssrc, ", ".join(names(want)))
+            return None
+        result = compare(ssrc, want, status)
+        if not result.ok:
+            return self._confirm_or_warn(ssrc, _want=want)
+        self._note_confirmation(result, whole=False)
+        return result
+
     def set_frequency(self, ssrc: int, frequency_hz: float):
         """
         Set the frequency of a channel
@@ -1187,7 +1366,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting frequency for SSRC {ssrc} to {frequency_hz/1e6:.3f} MHz")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_preset(self, ssrc: int, preset: str):
         """
@@ -1212,7 +1391,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting preset for SSRC {ssrc} to {preset}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_sample_rate(self, ssrc: int, sample_rate: int):
         """
@@ -1237,7 +1416,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting sample rate for SSRC {ssrc} to {sample_rate} Hz")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_agc(self, ssrc: int, enable: bool, hangtime: Optional[float] = None,
                 headroom: Optional[float] = None, recovery_rate: Optional[float] = None,
@@ -1275,7 +1454,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
 
         logger.info(f"Setting AGC for SSRC {ssrc}: enable={enable}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_gain(self, ssrc: int, gain_db: float):
         """
@@ -1300,7 +1479,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting gain for SSRC {ssrc} to {gain_db} dB")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_filter(self, ssrc: int, low_edge: Optional[float] = None, 
                    high_edge: Optional[float] = None, kaiser_beta: Optional[float] = None):
@@ -1328,7 +1507,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting filter for SSRC {ssrc}: low={low_edge}, high={high_edge}, beta={kaiser_beta}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_shift_frequency(self, ssrc: int, shift_hz: float):
         """
@@ -1347,7 +1526,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting frequency shift for SSRC {ssrc} to {shift_hz} Hz")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_output_level(self, ssrc: int, level: float):
         """
@@ -1366,7 +1545,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting output level for SSRC {ssrc} to {level}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def _derive_client_destination(self) -> Optional[str]:
         """Derive the per-client destination multicast group, or None.
@@ -1696,6 +1875,8 @@ class RadiodControl:
         if env_ttl is not None:
             self.set_output_ttl(ssrc, env_ttl)
 
+        # Everything above in one look; what radiod refused is logged.
+        self._confirm_or_warn(ssrc)
         logger.info(f"Channel {ssrc} created and configured")
         return ssrc
     
@@ -2098,6 +2279,13 @@ class RadiodControl:
                         env_ttl = _env_channel_ttl()
                         if env_ttl is not None:
                             self.set_output_ttl(ssrc, env_ttl)
+                        # The poll above cannot see the gain or the AGC.
+                        level = bytearray([CMD])
+                        encode_int(level, StatusType.OUTPUT_SSRC, ssrc)
+                        encode_int(level, StatusType.AGC_ENABLE, agc_enable)
+                        encode_double(level, StatusType.GAIN, gain)
+                        self._remember_request(level)
+                        existing.refused = self._refused(self._confirm_or_warn(ssrc))
                         return existing
                     else:
                         logger.info(
@@ -2130,7 +2318,11 @@ class RadiodControl:
             high_edge=high_edge,
             kaiser_beta=kaiser_beta,
         )
-        
+        # create_channel() has compared all of that with radiod's status.
+        confirmation = self._confirmations.get(ssrc) if self.CONFIRM else None
+        refused = self._refused(confirmation)
+        encoding_refused = any(r.name == "OUTPUT_ENCODING" for r in refused)
+
         # Confirm the channel landed via one targeted O(1) poll.  This was a
         # looped discover_channels() sweep (O(total channels), re-listing every
         # channel each iteration) which stalled badly on a busy shared radiod —
@@ -2155,7 +2347,8 @@ class RadiodControl:
         # Keep polling until radiod reports the requested encoding.  If it
         # still differs at the deadline, return what radiod reports (the
         # stream must decode what is on the wire) and say so loudly.
-        if encoding != 0 and channel.encoding != encoding:
+        # A refused encoding will not settle, so do not wait for it.
+        if encoding != 0 and channel.encoding != encoding and not encoding_refused:
             deadline = time.monotonic() + timeout
             stale = channel.encoding
             while time.monotonic() < deadline:
@@ -2200,7 +2393,12 @@ class RadiodControl:
             f"{channel.frequency/1e6:.3f} MHz, {channel.preset}, "
             f"{channel.sample_rate} Hz"
         )
+        channel.refused = refused
         return channel
+
+    @staticmethod
+    def _refused(confirmation: Optional[Confirmation]) -> tuple:
+        return tuple(confirmation.refused) if confirmation is not None else ()
     
     def remove_channel(self, ssrc: int):
         """
@@ -2639,6 +2837,10 @@ class RadiodControl:
                     # Check if this response is for our command
                     if status.get('ssrc') == ssrc and status.get('command_tag') == command_tag:
                         logger.info(f"Received matching status response for SSRC {ssrc}")
+                        result = compare(ssrc, requested(cmdbuffer), response_buffer)
+                        self._note_confirmation(result, whole=False)
+                        if result.refused:
+                            status['refused'] = tuple(result.refused)
                         return status
                     else:
                         logger.debug(f"Response not for us: ssrc={status.get('ssrc')}, tag={status.get('command_tag')}")
@@ -2823,7 +3025,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting PLL for SSRC {ssrc}: enable={enable}, bw={bandwidth_hz} Hz, square={square}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_squelch(self, ssrc: int, enable: bool = True, open_snr_db: Optional[float] = None, 
                     close_snr_db: Optional[float] = None):
@@ -2856,7 +3058,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting squelch for SSRC {ssrc}: enable={enable}, open={open_snr_db} dB, close={close_snr_db} dB")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_output_channels(self, ssrc: int, channels: int):
         """
@@ -2886,7 +3088,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting output channels for SSRC {ssrc} to {channels}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_envelope_detection(self, ssrc: int, enable: bool):
         """
@@ -2910,7 +3112,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting envelope detection for SSRC {ssrc}: {enable}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_independent_sideband(self, ssrc: int, enable: bool):
         """
@@ -2936,7 +3138,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting ISB mode for SSRC {ssrc}: {enable}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_fm_threshold_extension(self, ssrc: int, enable: bool):
         """
@@ -2960,7 +3162,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting FM threshold extension for SSRC {ssrc}: {enable}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_agc_threshold(self, ssrc: int, threshold_db: float):
         """
@@ -2984,7 +3186,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting AGC threshold for SSRC {ssrc}: {threshold_db} dB")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_opus_bitrate(self, ssrc: int, bitrate: int):
         """
@@ -3011,7 +3213,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting Opus bitrate for SSRC {ssrc}: {bitrate} bps")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_opus_dtx(self, ssrc: int, enable: bool):
         """
@@ -3031,13 +3233,13 @@ class RadiodControl:
         cmdbuffer = bytearray()
         cmdbuffer.append(CMD)
         
-        encode_bool(cmdbuffer, StatusType.OPUS_DTX, enable)
+        encode_int(cmdbuffer, StatusType.OPUS_DTX, 1 if enable else 0)
         encode_int(cmdbuffer, StatusType.OUTPUT_SSRC, ssrc)
         encode_int(cmdbuffer, StatusType.COMMAND_TAG, secrets.randbits(31))
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting Opus DTX for SSRC {ssrc}: {enable}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_opus_application(self, ssrc: int, application: int):
         """
@@ -3066,7 +3268,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting Opus application for SSRC {ssrc}: {application}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_opus_bandwidth(self, ssrc: int, bandwidth: int):
         """
@@ -3097,7 +3299,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting Opus bandwidth for SSRC {ssrc}: {bandwidth}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_opus_fec(self, ssrc: int, loss_percent: int):
         """
@@ -3125,7 +3327,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting Opus FEC for SSRC {ssrc}: {loss_percent}% expected loss")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_max_delay(self, ssrc: int, max_blocks: int):
         """
@@ -3157,7 +3359,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting max delay for SSRC {ssrc}: {max_blocks} blocks")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     # Backward compatibility alias
     def set_packet_buffering(self, ssrc: int, min_blocks: int):
@@ -3201,7 +3403,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting filter2 for SSRC {ssrc}: blocksize={blocksize}, beta={kaiser_beta}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_spectrum(self, ssrc: int, bin_bw_hz: Optional[float] = None, bin_count: Optional[int] = None,
                      crossover_hz: Optional[float] = None, kaiser_beta: Optional[float] = None,
@@ -3313,7 +3515,7 @@ class RadiodControl:
             f"window={window_type}, avg={avg}, overlap={overlap}, "
             f"base={base}, step={step}, lifetime={lifetime}"
         )
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_status_interval(self, ssrc: int, interval: int):
         """
@@ -3340,7 +3542,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting status interval for SSRC {ssrc}: {interval} frames")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_demod_type(self, ssrc: int, demod_type: int):
         """
@@ -3375,7 +3577,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting demod type for SSRC {ssrc}: {demod_type}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_output_encoding(self, ssrc: int, encoding: int):
         """
@@ -3407,7 +3609,7 @@ class RadiodControl:
         
         self._requested_encoding[ssrc] = encoding
         logger.info(f"Setting output encoding for SSRC {ssrc}: {encoding}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_rf_gain(self, ssrc: int, gain_db: float):
         """
@@ -3434,7 +3636,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting RF gain for SSRC {ssrc}: {gain_db} dB")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_rf_attenuation(self, ssrc: int, atten_db: float):
         """
@@ -3461,7 +3663,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting RF attenuation for SSRC {ssrc}: {atten_db} dB")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_destination(self, ssrc: int, address: str, port: int = 5004):
         """
@@ -3490,7 +3692,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting destination for SSRC {ssrc}: {address}:{port}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_first_lo(self, ssrc: int, frequency_hz: float):
         """
@@ -3517,7 +3719,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting first LO frequency for SSRC {ssrc}: {frequency_hz/1e6:.3f} MHz")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     def set_options(self, ssrc: int, set_bits: int = 0, clear_bits: int = 0):
         """
@@ -3549,7 +3751,7 @@ class RadiodControl:
         encode_eol(cmdbuffer)
         
         logger.info(f"Setting options for SSRC {ssrc}: set=0x{set_bits:x}, clear=0x{clear_bits:x}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
     
     # ------------------------------------------------------------------
     # Additional setters for full `control` parity
@@ -3578,7 +3780,7 @@ class RadiodControl:
         encode_int(cmdbuffer, StatusType.COMMAND_TAG, secrets.randbits(31))
         encode_eol(cmdbuffer)
         logger.info(f"Setting LOCK={lock} for SSRC {ssrc}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
 
     def set_pl_tone(self, ssrc: int, freq_hz: float):
         """Set FM PL (CTCSS) tone-squelch frequency in Hz. 0 disables."""
@@ -3590,7 +3792,7 @@ class RadiodControl:
         encode_int(cmdbuffer, StatusType.COMMAND_TAG, secrets.randbits(31))
         encode_eol(cmdbuffer)
         logger.info(f"Setting PL tone = {freq_hz} Hz for SSRC {ssrc}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
 
     def set_headroom(self, ssrc: int, headroom_db: float):
         """Set audio-level headroom (dB below full scale, typically negative)."""
@@ -3602,7 +3804,7 @@ class RadiodControl:
         encode_int(cmdbuffer, StatusType.COMMAND_TAG, secrets.randbits(31))
         encode_eol(cmdbuffer)
         logger.info(f"Setting headroom = {headroom_db} dB for SSRC {ssrc}")
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
 
     def set_agc_hangtime(self, ssrc: int, seconds: float):
         """Set AGC hang time in seconds."""
@@ -3613,7 +3815,7 @@ class RadiodControl:
         encode_int(cmdbuffer, StatusType.OUTPUT_SSRC, ssrc)
         encode_int(cmdbuffer, StatusType.COMMAND_TAG, secrets.randbits(31))
         encode_eol(cmdbuffer)
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
 
     def set_agc_recovery_rate(self, ssrc: int, db_per_sec: float):
         """Set AGC recovery rate in dB/sec."""
@@ -3624,7 +3826,7 @@ class RadiodControl:
         encode_int(cmdbuffer, StatusType.OUTPUT_SSRC, ssrc)
         encode_int(cmdbuffer, StatusType.COMMAND_TAG, secrets.randbits(31))
         encode_eol(cmdbuffer)
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
 
     def set_kaiser_beta(self, ssrc: int, beta: float):
         """Set primary filter Kaiser β."""
@@ -3639,7 +3841,7 @@ class RadiodControl:
         encode_int(cmdbuffer, StatusType.OUTPUT_SSRC, ssrc)
         encode_int(cmdbuffer, StatusType.COMMAND_TAG, secrets.randbits(31))
         encode_eol(cmdbuffer)
-        self.send_command(cmdbuffer)
+        return self._send_and_confirm(cmdbuffer)
 
     # ------------------------------------------------------------------
     # Typed status access (used by CLI / TUI)

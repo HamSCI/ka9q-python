@@ -693,7 +693,8 @@ class Ka9qApp(App):
             f"radiod: {self._host}   SSRC: {self._ssrc or 'any'}"
         )
         if self._control is None:
-            self._control = RadiodControl(self._host, interface=self._interface)
+            self._control = RadiodControl(
+                self._host, interface=self._interface, confirm=False)  # shows live status
         ssrcs = {self._ssrc} if self._ssrc else None
         if self._worker is not None:
             self._worker.stop()
