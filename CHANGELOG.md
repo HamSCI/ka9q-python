@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.34.0 (2026-12-30)
 
 ### F32 IQ packets are no longer copied on the way in
 
@@ -64,6 +64,14 @@ AGC, destination, lifetime, squelch, PLL, Opus and spectrum settings.
 
 Not covered: `set_sweep()`, `set_pilot()` and `set_options()`, and the
 keepalive `set_channel_lifetime()`.
+
+### `KA9Q_CHANNEL_TTL=0`: keep a client's streams on the radiod host
+
+Set it in a client's environment, and the channels that client creates or
+reuses ask radiod for TTL 0. A stream consumed on the same host then never
+crosses the network interface. `RadiodControl.set_output_ttl()` does the same
+for one channel and reads the setting back. It needs a ka9q-radio that takes
+OUTPUT_TTL per channel; an older one ignores it. Unset, nothing changes.
 
 ## 3.33.0 (2026-12-25)
 
