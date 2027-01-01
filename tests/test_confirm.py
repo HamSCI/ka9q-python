@@ -284,3 +284,39 @@ def test_reversed_edges_and_zero_values():
     encode_eol(st)
     assert compare(1, requested(cmd), st).ok
     assert tag_and_ssrc(cmd) == (None, None)
+
+
+def test_a_reused_channel_carries_a_time_pair_read_after_the_check():
+    """The check takes about 0.3 s.  The pair read before it is that much old
+    when ensure_channel() returns, and a caller that takes it as new reads
+    0.3 s of error into every sample's time (AC0G-B4, 2026-12-31)."""
+    r = FakeRadiod()
+    c = control(r)
+    order, poll = [], _poll(r)
+
+    def timed_poll(ssrc, **kw):
+        info = poll(ssrc, **kw)
+        if info is not None:
+            order.append("poll")
+            info.update_anchor(1_000 + len(order), 2_000 + len(order))
+        return info
+
+    c.poll_channel = timed_poll
+    _ensure(c)                                        # creates it
+    order.clear()
+    check = c._confirm_or_warn
+    c._confirm_or_warn = lambda *a, **kw: (order.append("check"), check(*a, **kw))[1]
+    info = _ensure(c)                                 # reuses it
+    assert order == ["poll", "check", "poll"]
+    assert info.get_anchor() == (1_003, 2_003)
+    assert info.refused == ()
+
+
+def test_a_reused_channel_survives_a_lost_second_reading():
+    r = FakeRadiod()
+    c = control(r)
+    c.poll_channel = MagicMock(side_effect=_poll(r))
+    _ensure(c)
+    first = _poll(r)(SSRC)
+    c.poll_channel = MagicMock(side_effect=[first, None])
+    assert _ensure(c) is first                        # its pair's age stays honest

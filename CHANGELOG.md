@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.34.1 (2027-01-01)
+
+### A reused channel comes back with a fresh time pair
+
+Since 3.34.0, `ensure_channel()` checks a reused channel's gain and AGC
+against radiod before it returns, which takes about 0.3 s. It returned the
+`(gps_time, rtp_timesnap)` pair it had read before that check. The pair was
+right, and `anchor_age_s()` gave its true age, but a caller that took it as
+new read 0.3 s of error into every sample's time: hf-timestd did, on two
+stations. `ensure_channel()` now reads the channel again after the check. If
+that second reading gets no answer, it returns the first one.
+
 ## 3.34.0 (2026-12-30)
 
 ### F32 IQ packets are no longer copied on the way in

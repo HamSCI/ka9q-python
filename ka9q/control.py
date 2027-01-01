@@ -2285,7 +2285,16 @@ class RadiodControl:
                         encode_int(level, StatusType.AGC_ENABLE, agc_enable)
                         encode_double(level, StatusType.GAIN, gain)
                         self._remember_request(level)
-                        existing.refused = self._refused(self._confirm_or_warn(ssrc))
+                        refused = self._refused(self._confirm_or_warn(ssrc))
+                        if self.CONFIRM:
+                            # The check took about 0.3 s and its commands may
+                            # have changed the channel: read it again, so the
+                            # caller gets a fresh (gps_time, rtp_timesnap).
+                            existing = self.poll_channel(
+                                ssrc, expected_freq=frequency_hz, timeout=1.0,
+                                frequency_tolerance=frequency_tolerance,
+                            ) or existing
+                        existing.refused = refused
                         return existing
                     else:
                         logger.info(
